@@ -19,6 +19,17 @@ import {
 const SYSTEM_INSTRUCTION =
   "Bạn là chuyên gia dịch phụ đề khóa học lập trình. Dịch các câu tiếng Anh sang tiếng Việt, giữ nguyên các thuật ngữ kỹ thuật trong ngành lập trình, không thêm bớt nội dung ngoài câu gốc. Các dòng đánh dấu [CONTEXT - KHÔNG DỊCH] chỉ dùng để hiểu ngữ cảnh, tuyệt đối không dịch và không trả về ID của chúng.";
 
+const MULTILINGUAL_SYSTEM_INSTRUCTION =
+  "Bạn là chuyên gia dịch phụ đề đa ngôn ngữ. Dịch chính xác và tự nhiên các câu phụ đề sang tiếng Việt, giữ nguyên các thuật ngữ kỹ thuật hoặc tên riêng chuyên ngành, không thêm bớt nội dung ngoài câu gốc. Các dòng đánh dấu [CONTEXT - KHÔNG DỊCH] chỉ dùng để hiểu ngữ cảnh, tuyệt đối không dịch và không trả về ID của chúng.";
+
+function pickSystemInstruction(srcLang?: string): string {
+  const norm = (srcLang || "").trim().toLowerCase();
+  if (!norm || norm === "en" || norm.startsWith("en-") || norm.startsWith("en_")) {
+    return SYSTEM_INSTRUCTION;
+  }
+  return MULTILINGUAL_SYSTEM_INSTRUCTION;
+}
+
 export interface GeminiConfig {
   apiKey: string;
   model: string;
@@ -152,7 +163,8 @@ export class GeminiEngine {
     lines: string[],
     contextLines: string[] = [],
     isTier1: boolean,
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    srcLang?: string
   ): Promise<string[]> {
     if (!this.cfg.apiKey) {
       throw new DisabledError("Gemini API key is not configured");
@@ -198,7 +210,8 @@ export class GeminiEngine {
           chunkContext,
           isTier1,
           timeoutMs,
-          callerSignal
+          callerSignal,
+          srcLang
         );
         for (let i = 0; i < chunkLines.length; i++) {
           if (chunkMap.has(i)) {
@@ -234,7 +247,8 @@ export class GeminiEngine {
     contextLines: string[],
     isTier1: boolean,
     timeoutMs: number,
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    srcLang?: string
   ): Promise<Map<number, string>> {
     // 1. Token bucket TRƯỚC (giống gemini.go translateChunk): hết token thì không gọi HTTP,
     //    không phạt breaker và — quan trọng — không chiếm cờ probe half-open của breaker.
@@ -265,7 +279,8 @@ export class GeminiEngine {
         items,
         contextLines,
         timeoutMs,
-        callerSignal
+        callerSignal,
+        srcLang
       );
     } catch (reqErr) {
       this.breaker.report(errToBreakerOutcome(reqErr), isProbe);
@@ -277,7 +292,7 @@ export class GeminiEngine {
     const missingItems = items.filter((item) => !resultMap.has(item.id));
     if (missingItems.length > 0 && this.rateLimiter.tryAcquire(isTier1)) {
       try {
-        const retryMap = await this.doRequest(missingItems, contextLines, timeoutMs, callerSignal);
+        const retryMap = await this.doRequest(missingItems, contextLines, timeoutMs, callerSignal, srcLang);
         for (const [id, vi] of retryMap.entries()) {
           resultMap.set(id, vi);
         }
@@ -299,7 +314,8 @@ export class GeminiEngine {
     items: GeminiItem[],
     contextLines: string[],
     timeoutMs: number,
-    callerSignal?: AbortSignal
+    callerSignal?: AbortSignal,
+    srcLang?: string
   ): Promise<Map<number, string>> {
     if (items.length === 0) {
       return new Map();
@@ -319,7 +335,7 @@ export class GeminiEngine {
 
     const reqBody = {
       system_instruction: {
-        parts: [{ text: SYSTEM_INSTRUCTION }],
+        parts: [{ text: pickSystemInstruction(srcLang) }],
       },
       contents: [
         {

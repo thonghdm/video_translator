@@ -18,6 +18,9 @@ export interface OverlayAppProps {
   onImportFile?: (file: File) => void;
   onExport?: (format: "srt" | "vtt", mode: "bilingual" | "target" | "source") => void;
   onToggleTts?: () => void;
+  onToggleAsr?: () => void;
+  onToggleAsrMuteOutput?: () => void;
+  onConfirmModelDownload?: (accepted: boolean) => void;
 }
 
 export function OverlayApp({
@@ -29,6 +32,9 @@ export function OverlayApp({
   onImportFile,
   onExport,
   onToggleTts,
+  onToggleAsr,
+  onToggleAsrMuteOutput,
+  onConfirmModelDownload,
 }: OverlayAppProps) {
   const s = useSyncExternalStore(store.subscribe, store.getState);
   const onReset = useCallback(
@@ -60,11 +66,16 @@ export function OverlayApp({
           message={s.message}
           hasTrack={s.hasTrack}
           ttsEnabled={Boolean(s.ttsEnabled)}
+          asrAvailable={s.asrAvailable}
+          asr={s.asr}
           onOffsetChange={onOffsetChange ?? (() => {})}
           onOffsetReset={onOffsetReset ?? (() => {})}
           onImportFile={onImportFile ?? (() => {})}
           onExport={onExport ?? (() => {})}
           onToggleTts={onToggleTts ?? (() => {})}
+          onToggleAsr={onToggleAsr ?? (() => {})}
+          onToggleAsrMuteOutput={onToggleAsrMuteOutput ?? (() => {})}
+          onConfirmModelDownload={onConfirmModelDownload ?? (() => {})}
         />
       )}
 

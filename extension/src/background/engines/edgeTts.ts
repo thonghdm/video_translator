@@ -8,6 +8,7 @@
 
 import type { TtsVoice } from "../../shared/messages";
 import { generateSecMsGecV2 } from "./edgeTtsDrm";
+import { ensureSharedOffscreenDocument } from "../offscreenManager";
 
 export const EDGE_TTS_CONFIG = {
   TRUSTED_CLIENT_TOKEN: "6A5AA1D4EAFF4E9FB37E23D68491D6F4",
@@ -569,43 +570,8 @@ export async function synthesizeEdgeTtsLocal(
   }
 }
 
-let offscreenCreating: Promise<void> | null = null;
-const OFFSCREEN_PATH = "src/offscreen/tts.html";
-
 async function ensureOffscreenDocument(): Promise<void> {
-  const runtimeWithContexts = chrome.runtime as typeof chrome.runtime & {
-    getContexts?: (filter: {
-      contextTypes: string[];
-      documentUrls?: string[];
-    }) => Promise<unknown[]>;
-  };
-  if (typeof runtimeWithContexts.getContexts === "function") {
-    const existing = await runtimeWithContexts.getContexts({
-      contextTypes: ["OFFSCREEN_DOCUMENT"],
-      documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
-    });
-    if (existing.length > 0) return;
-  }
-
-  if (!offscreenCreating) {
-    offscreenCreating = chrome.offscreen
-      .createDocument({
-        url: OFFSCREEN_PATH,
-        reasons: ["BLOBS" as chrome.offscreen.Reason],
-        justification: "Run Edge TTS WebSocket inside frame context for DNR header rules",
-      })
-      .catch((err: unknown) => {
-        // Bỏ qua nếu đã có offscreen document đang mở
-        const msg = (err as Error)?.message || "";
-        if (!msg.includes("Only a single offscreen")) {
-          throw err;
-        }
-      })
-      .finally(() => {
-        offscreenCreating = null;
-      });
-  }
-  await offscreenCreating;
+  await ensureSharedOffscreenDocument();
 }
 
 async function synthesizeViaOffscreen(

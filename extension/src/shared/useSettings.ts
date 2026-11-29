@@ -58,7 +58,6 @@ export function useSettings(): UseSettingsResult {
     let mounted = true;
     void loadSettings({ includeApiKey: true }).then((s) => {
       if (!mounted) return;
-      // Người dùng có thể đã đổi gì đó trước khi load xong
       setSettings(pendingRef.current ? deepMerge(s, pendingRef.current) : s);
       setLoaded(true);
     });
@@ -71,7 +70,6 @@ export function useSettings(): UseSettingsResult {
       { includeApiKey: true }
     );
 
-    // Popup sắp đóng / tab Options bị ẩn → lưu ngay
     const onHide = () => {
       void flush();
     };
@@ -90,16 +88,21 @@ export function useSettings(): UseSettingsResult {
     };
   }, [flush]);
 
-  const updateSettings = useCallback((partial: Partial<Settings>) => {
-    setSettings((prev) => deepMerge(prev, partial));
-    pendingRef.current = pendingRef.current ? deepMerge(pendingRef.current, partial) : structuredClone(partial);
-    setSaving(true);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      void flush();
-    }, SETTINGS_DEBOUNCE_MS);
-  }, [flush]);
+  const updateSettings = useCallback(
+    (partial: Partial<Settings>) => {
+      setSettings((prev) => deepMerge(prev, partial));
+      pendingRef.current = pendingRef.current
+        ? deepMerge(pendingRef.current, partial)
+        : structuredClone(partial);
+      setSaving(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        void flush();
+      }, SETTINGS_DEBOUNCE_MS);
+    },
+    [flush]
+  );
 
   const resetDefaults = useCallback(async (keepApiKey = true): Promise<void> => {
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -109,6 +112,7 @@ export function useSettings(): UseSettingsResult {
     // Giữ (hoặc xóa) TẤT CẢ key lưu riêng: thiếu dòng nào thì "Khôi phục mặc định" sẽ ghi "" đè lên key đó
     fresh.gemini.apiKey = keepApiKey ? settingsRef.current.gemini.apiKey : "";
     fresh.deepl.apiKey = keepApiKey ? settingsRef.current.deepl.apiKey : "";
+    fresh.asr.groqApiKey = keepApiKey ? settingsRef.current.asr.groqApiKey : "";
     setSettings(fresh);
     await saveSettings(fresh);
     setSaving(false);

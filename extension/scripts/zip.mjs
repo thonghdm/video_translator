@@ -77,26 +77,26 @@ function buildZip(files) {
 
     // Local file header (30 bytes)
     const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0); // signature
-    lh.writeUInt16LE(20, 4);         // version needed: 2.0
-    lh.writeUInt16LE(0x0800, 6);     // flags: UTF-8 filename
-    lh.writeUInt16LE(method, 8);     // method: 8 (deflate) hoặc 0 (stored)
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0x0800, 6);
+    lh.writeUInt16LE(method, 8);
     lh.writeUInt16LE(dosTime, 10);
     lh.writeUInt16LE(dosDate, 12);
     lh.writeUInt32LE(crc, 14);
     lh.writeUInt32LE(compressedSize, 18);
     lh.writeUInt32LE(uncompressedSize, 22);
     lh.writeUInt16LE(nameBuf.length, 26);
-    lh.writeUInt16LE(0, 28);         // extra field len
+    lh.writeUInt16LE(0, 28);
 
     localChunks.push(lh, nameBuf, compressed);
 
     // Central directory header (46 bytes)
     const cd = Buffer.alloc(46);
-    cd.writeUInt32LE(0x02014b50, 0); // signature
-    cd.writeUInt16LE(20, 4);         // version made by
-    cd.writeUInt16LE(20, 6);         // version needed
-    cd.writeUInt16LE(0x0800, 8);     // flags: UTF-8
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0x0800, 8);
     cd.writeUInt16LE(method, 10);
     cd.writeUInt16LE(dosTime, 12);
     cd.writeUInt16LE(dosDate, 14);
@@ -104,12 +104,12 @@ function buildZip(files) {
     cd.writeUInt32LE(compressedSize, 20);
     cd.writeUInt32LE(uncompressedSize, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
-    cd.writeUInt16LE(0, 30);         // extra len
-    cd.writeUInt16LE(0, 32);         // comment len
-    cd.writeUInt16LE(0, 34);         // disk number start
-    cd.writeUInt16LE(0, 36);         // internal attrs
-    cd.writeUInt32LE(0x81a40000, 38);// external attrs (-rw-r--r--)
-    cd.writeUInt32LE(offset, 42);    // local header offset
+    cd.writeUInt16LE(0, 30);
+    cd.writeUInt16LE(0, 32);
+    cd.writeUInt16LE(0, 34);
+    cd.writeUInt16LE(0, 36);
+    cd.writeUInt32LE(0x81a40000, 38);
+    cd.writeUInt32LE(offset, 42);
 
     cdChunks.push(cd, nameBuf);
 
@@ -121,14 +121,14 @@ function buildZip(files) {
 
   // End of central directory record (22 bytes)
   const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0); // signature
-  eocd.writeUInt16LE(0, 4);          // disk number
-  eocd.writeUInt16LE(0, 6);          // cd start disk
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
   eocd.writeUInt16LE(files.length, 8);
   eocd.writeUInt16LE(files.length, 10);
   eocd.writeUInt32LE(cdSize, 12);
   eocd.writeUInt32LE(cdOffset, 16);
-  eocd.writeUInt16LE(0, 20);         // comment len
+  eocd.writeUInt16LE(0, 20);
 
   return Buffer.concat([...localChunks, ...cdChunks, eocd]);
 }
@@ -156,7 +156,6 @@ const zipFilePath = join(releaseDir, zipFileName);
 
 writeFileSync(zipFilePath, zipBuffer);
 
-// Tự kiểm tra: đọc lại central directory, giải nén từng file và so CRC + nội dung với dist/
 function verifyZip(buf, expected) {
   const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (eocd < 0) throw new Error("thiếu End of Central Directory");
@@ -213,11 +212,11 @@ const firefoxFiles = files.map((f) => {
   if (manifestObj.background && manifestObj.background.service_worker) {
     manifestObj.background.scripts = [manifestObj.background.service_worker];
   }
-  // Firefox hỗ trợ webRequestBlocking để ghi đè Origin/User-Agent trên WebSocket Edge TTS, và không dùng quyền offscreen của Chrome
+  // Firefox không hỗ trợ quyền offscreen và tabCapture độc quyền của Chrome
   manifestObj.permissions = Array.from(
     new Set(
       [...(manifestObj.permissions ?? []), "webRequest", "webRequestBlocking"].filter(
-        (p) => p !== "offscreen"
+        (p) => p !== "offscreen" && p !== "tabCapture"
       )
     )
   );

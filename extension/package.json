@@ -7,14 +7,16 @@
     "node": ">=18"
   },
   "scripts": {
+    "predev": "node scripts/copy-ort.mjs",
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/verify-dist.mjs",
+    "build": "node scripts/copy-ort.mjs && tsc --noEmit && vite build && node scripts/verify-dist.mjs",
     "zip": "pnpm run build && node scripts/zip.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "verify": "node scripts/verify-dist.mjs"
   },
   "dependencies": {
+    "@huggingface/transformers": "3.8.1",
     "clsx": "^2.1.1",
     "idb": "^8.0.0",
     "lucide-react": "^1.16.0",

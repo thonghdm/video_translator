@@ -34,6 +34,9 @@ export interface OverlayHostOptions {
   onImportFile?: (file: File) => void;
   onExport?: (format: "srt" | "vtt", mode: "bilingual" | "target" | "source") => void;
   onToggleTts?: () => void;
+  onToggleAsr?: () => void;
+  onToggleAsrMuteOutput?: () => void;
+  onConfirmModelDownload?: (accepted: boolean) => void;
 }
 
 const HOST_TAG = "subtrans-overlay";
@@ -117,6 +120,9 @@ export class OverlayHost {
         onImportFile: opts.onImportFile,
         onExport: opts.onExport,
         onToggleTts: opts.onToggleTts,
+        onToggleAsr: opts.onToggleAsr,
+        onToggleAsrMuteOutput: opts.onToggleAsrMuteOutput,
+        onConfirmModelDownload: opts.onConfirmModelDownload,
       })
     );
 

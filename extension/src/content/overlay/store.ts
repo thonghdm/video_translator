@@ -5,7 +5,23 @@
  */
 
 import type { SubtitleItem, SubtitleMode } from "../../shared/types";
+import type { AsrUiState } from "../../shared/messages";
 import { DEFAULT_SETTINGS, type Settings } from "../../shared/settings";
+
+export interface AsrOverlayView {
+  state: AsrUiState;
+  pct?: number;
+  backend?: string;
+  perfTier?: "ok" | "slow";
+  captureMode?: "element" | "tab" | "prebuffer";
+  /** Số giây âm thanh đã giải mã trước so với vị trí đang phát (khi dùng Pre-buffer 0s trễ) */
+  bufferedAheadSec?: number;
+  note?: string;
+  dropped?: number;
+  confirmApproxMb?: number;
+  /** Đang tắt tiếng xuất ra loa (chỉ xem sub im lặng, AI vẫn thu âm ngầm) */
+  outputMuted?: boolean;
+}
 
 export interface OverlayState {
   item: SubtitleItem | null;
@@ -29,6 +45,10 @@ export interface OverlayState {
   trackTitle?: string;
   /** Trạng thái bật/tắt thuyết minh tiếng Việt (Edge TTS) */
   ttsEnabled?: boolean;
+  /** Cho phép hiện nút "🎧 Nghe & dịch" trên MiniToolbar (khi video chưa có phụ đề sẵn) */
+  asrAvailable: boolean;
+  /** Trạng thái nhận diện giọng nói trực tiếp */
+  asr: AsrOverlayView;
 }
 
 export type Listener = () => void;
@@ -51,6 +71,8 @@ export class OverlayStore {
       hasTrack: false,
       hover: false,
       ttsEnabled: false,
+      asrAvailable: false,
+      asr: { state: "off" },
       ...initial,
     };
   }

@@ -13,12 +13,15 @@ import { DEFAULT_SETTINGS, loadSettings, onSettingsChanged, type Settings } from
 import { GtxQueue } from "./engines/gtx";
 import { GeminiEngine } from "./engines/gemini";
 import { DeepLEngine } from "./engines/deepl";
+import { GroqAsrEngine, ensureGroqHeaderRules } from "./engines/groqAsr";
+import { GeminiAsrEngine } from "./engines/geminiAsr";
 import { ensureEdgeTtsHeaderRules } from "./engines/edgeTts";
 import { TranslationRouter } from "./router";
 import { StateManager } from "./state";
 import { MessagingHub } from "./messaging";
 import { SubtransDB } from "./cache/db";
 import { DriveSidecarService } from "./drive/sidecarService";
+import { AsrCoordinatorService } from "./asr/tabCaptureService";
 import { recordInstalledUpdate, restoreUpdateBadge } from "./updates";
 
 chrome.runtime.onInstalled.addListener((details) => {
@@ -33,17 +36,21 @@ const log = (...args: unknown[]) => {
 const D = DEFAULT_SETTINGS;
 const phraseCache = new LRUCache<string, string>(8000);
 const gtxBreaker = new CircuitBreaker(defaultBreakerConfig());
-const geminiBreaker = new CircuitBreaker(defaultBreakerConfig()); // = cấu hình NewGeminiClient của Go
+const geminiBreaker = new CircuitBreaker(defaultBreakerConfig());
 const geminiBucket = new TokenBucket(D.gemini.rpm);
 const gtxQueue = new GtxQueue(D.gtx.concurrency, D.gtx.gapMs);
 const subtransDB = new SubtransDB();
 
-// Trần backoff 6 giờ (mặc định 10 phút): HTTP 456 (hết hạn mức tháng) phải khóa DeepL đủ 6 giờ như DeepLQuotaError,
-// không mở lại mỗi 10 phút để gọi thử. 429 vẫn theo Retry-After (sàn 15 s của breaker).
 const deeplBreaker = new CircuitBreaker({ ...defaultBreakerConfig(), maxBackoffMs: 6 * 60 * 60 * 1000 });
 const deeplQueue = new GtxQueue(1, 250);
 const deeplEngine = new DeepLEngine({ apiKey: "" });
 let deeplPrefs = { enabled: D.deepl.enabled, prefer: D.deepl.prefer };
+
+let geminiCfgSnapshot = {
+  apiKey: "",
+  model: D.gemini.model,
+  endpoint: D.gemini.endpoint,
+};
 
 const geminiEngine = new GeminiEngine(
   {
@@ -58,6 +65,13 @@ const geminiEngine = new GeminiEngine(
   geminiBreaker,
   geminiBucket
 );
+
+const groqAsrEngine = new GroqAsrEngine({
+  apiKey: "",
+  model: D.asr.groqModel,
+});
+const geminiAsrEngine = new GeminiAsrEngine(() => geminiCfgSnapshot);
+const asrCoordinator = new AsrCoordinatorService();
 
 const router = new TranslationRouter(
   { mode: D.mode, geminiModel: D.gemini.model, gtxTimeoutMs: D.gtx.timeoutMs },
@@ -87,10 +101,20 @@ const messagingHub = new MessagingHub(
   subtransDB,
   async () => cachePolicy,
   driveSidecar,
-  deeplBreaker
+  deeplBreaker,
+  {
+    groq: groqAsrEngine,
+    geminiAsr: geminiAsrEngine,
+    coordinator: asrCoordinator,
+  }
 );
 
 function applySettings(s: Settings): void {
+  geminiCfgSnapshot = {
+    apiKey: s.gemini.apiKey,
+    model: s.gemini.model,
+    endpoint: s.gemini.endpoint,
+  };
   geminiEngine.updateConfig({
     apiKey: s.gemini.apiKey,
     model: s.gemini.model,
@@ -104,6 +128,10 @@ function applySettings(s: Settings): void {
   gtxQueue.updateConfig(s.gtx.concurrency, s.gtx.gapMs);
   deeplEngine.updateKey(s.deepl.apiKey);
   deeplPrefs = { enabled: s.deepl.enabled, prefer: s.deepl.prefer };
+  groqAsrEngine.updateConfig({
+    apiKey: s.asr.groqApiKey,
+    model: s.asr.groqModel,
+  });
   router.updateConfig({ mode: s.mode, geminiModel: s.gemini.model, gtxTimeoutMs: s.gtx.timeoutMs });
   cachePolicy = { ...s.cache };
   driveAuto = s.drive.autoSidecar;
@@ -112,6 +140,7 @@ function applySettings(s: Settings): void {
 // 2. Khởi tạo bất đồng bộ
 async function init(): Promise<void> {
   await ensureEdgeTtsHeaderRules();
+  await ensureGroqHeaderRules();
   await restoreUpdateBadge().catch((err) => console.warn("[SubTrans] Update badge:", err));
   await stateManager.restore();
   const settings = await loadSettings();
@@ -132,7 +161,6 @@ onSettingsChanged((s) => {
   messagingHub.broadcastStatus();
 });
 
-// 4. Debug helper trong môi trường development (Phase 2)
 if (import.meta.env.DEV) {
   (globalThis as unknown as { __subtransDebugTranslate: unknown }).__subtransDebugTranslate = (
     lines: string[]

@@ -104,10 +104,14 @@ export class Scheduler {
 
   public updateSettings(patch: {
     mode?: TranslateMode;
+    srcLang?: string;
     geminiModel?: string;
     maxItemsTier2?: number;
     pretranslateWholeTrack?: boolean;
   }): void {
+    if (patch.srcLang && patch.srcLang !== this.opts.srcLang) {
+      this.opts.srcLang = patch.srcLang;
+    }
     if (patch.mode && patch.mode !== this.opts.mode) {
       this.opts.mode = patch.mode;
       this.upgradeAttempts.clear(); // đổi mode: cho phép thử upgrade lại

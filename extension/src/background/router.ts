@@ -156,7 +156,7 @@ export class TranslationRouter {
         out =
           tier.id === "api"
             ? await this.viaMachine(input, srcLang, isTier1, signal)
-            : await this.viaGemini(input, pending, todoLines, isTier1, signal);
+            : await this.viaGemini(input, pending, todoLines, isTier1, signal, srcLang);
       } catch (err) {
         if (err instanceof CanceledError || signal?.aborted) {
           throw err instanceof CanceledError ? err : new CanceledError();
@@ -357,7 +357,8 @@ export class TranslationRouter {
     pending: number[],
     todoLines: string[],
     isTier1: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    srcLang?: string
   ): Promise<string[]> {
     if (!this.geminiEngine.hasKey()) {
       return Promise.reject(new DisabledError());
@@ -365,6 +366,6 @@ export class TranslationRouter {
     // Ngữ cảnh: 2 dòng ngay trước dòng đầu tiên cần dịch (nếu có trong batch)
     const first = pending[0];
     const context = first > 0 ? todoLines.slice(Math.max(0, first - 2), first) : [];
-    return this.geminiEngine.translateLines(input, context, isTier1, signal);
+    return this.geminiEngine.translateLines(input, context, isTier1, signal, srcLang);
   }
 }

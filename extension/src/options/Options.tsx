@@ -6,6 +6,7 @@
 import { useEffect, useState, useCallback } from "react";
 import { useSettings } from "../shared/useSettings";
 import { TtsSettingsSection } from "../shared/TtsSettingsSection";
+import { AsrSettingsSection } from "../shared/AsrSettingsSection";
 import { NumberField } from "./NumberField";
 import type { UiReq } from "../shared/messages";
 import {
@@ -565,6 +566,15 @@ export function Options() {
               </div>
             )}
           </div>
+        </section>
+
+        {/* Nghe & Dịch video không có phụ đề (ASR Đa ngôn ngữ) */}
+        <section className="p-5 rounded-xl bg-player-surface border border-player-border">
+          <AsrSettingsSection
+            asr={settings.asr}
+            hasGeminiKey={Boolean(settings.gemini.apiKey)}
+            onChange={(asr) => updateSettings({ asr })}
+          />
         </section>
 
         {/* Thuyết minh tiếng Việt (Edge Neural TTS) */}

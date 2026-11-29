@@ -20,6 +20,10 @@ const CHANGELOG: Record<string, readonly string[]> = {
     "Thông báo nội dung cập nhật ngay trong popup.",
     "Hướng dẫn tải lại trang khi tiện ích mất kết nối sau cập nhật.",
   ],
+  "0.1.4": [
+    "Thuyết minh tiếng Việt tự động bằng giọng đọc Edge Neural TTS.",
+    "Hỗ trợ nghe và dịch trực tiếp video không có phụ đề trên mọi trang web.",
+  ],
 };
 
 export function changelogFor(version: string): readonly string[] {

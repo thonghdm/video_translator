@@ -8,11 +8,16 @@ export default defineConfig({
     react(),
     crx({ manifest })
   ],
+  worker: {
+    format: "es"
+  },
   build: {
     target: "esnext",
+    modulePreload: false,
     rollupOptions: {
       input: {
-        offscreen: "src/offscreen/tts.html"
+        offscreen: "src/offscreen/tts.html",
+        asrHost: "src/asr/host.html"
       }
     }
   }

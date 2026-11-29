@@ -112,6 +112,8 @@ export class Session {
   // Buffer gom lưu cache (debounce 2s)
   private readonly saveLinesBuffer = new Map<string /*engineKey*/, Map<number /*id*/, string /*text*/>>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveTrackTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingAsrTrackSave: { cues: Cue[]; sourceHash: string } | null = null;
 
   constructor(
     private readonly video: HTMLVideoElement,
@@ -121,6 +123,7 @@ export class Session {
     private readonly opts: SessionOptions = {}
   ) {
     this.disposer.add(() => this.stopLoop());
+    this.disposer.add(() => this.flushAsrTrackSave());
     this.disposer.add(() => this.flushSaveLines());
     this.disposer.add(() => this.scheduler?.dispose());
     this.disposer.add(() => this.source.dispose());
@@ -206,6 +209,11 @@ export class Session {
     const off = this.source.onCuesChanged?.((next) => this.handleCuesChanged(next));
     if (off) this.disposer.add(off);
 
+    const offLang = this.source.onLangDetected?.((lang) => {
+      this.scheduler?.updateSettings({ srcLang: lang });
+    });
+    if (offLang) this.disposer.add(offLang);
+
     this.bindVideoEvents();
     return this.items.length;
   }
@@ -240,6 +248,7 @@ export class Session {
   }
 
   public dispose(): void {
+    this.flushAsrTrackSave();
     this.flushSaveLines();
     this.disposer.disposeAll();
     this.items = [];
@@ -250,10 +259,36 @@ export class Session {
 
   // ---------------------------------------------------------------------------
 
+  private flushAsrTrackSave(): void {
+    if (this.saveTrackTimer) {
+      clearTimeout(this.saveTrackTimer);
+      this.saveTrackTimer = null;
+    }
+    if (!this.pendingAsrTrackSave || !this.opts.port) return;
+    const { cues, sourceHash } = this.pendingAsrTrackSave;
+    this.pendingAsrTrackSave = null;
+    this.opts.port.send({
+      type: "cache.saveTrack",
+      track: this.source.track,
+      cues,
+      sourceHash,
+    });
+  }
+
+  private scheduleAsrTrackSave(cues: Cue[], sourceHash: string): void {
+    this.pendingAsrTrackSave = { cues, sourceHash };
+    if (!this.saveTrackTimer) {
+      this.saveTrackTimer = setTimeout(() => {
+        this.saveTrackTimer = null;
+        this.flushAsrTrackSave();
+      }, 6000);
+    }
+  }
+
   /**
-   * Track nạp thêm/đổi cue (player HLS nạp dần, hoặc đổi nội dung):
+   * Track nạp thêm/đổi cue (player HLS nạp dần, hoặc ASR nhận dạng trực tiếp):
    * - chỉ giữ bản dịch của dòng có CÙNG id VÀ CÙNG câu gốc (tránh gắn bản dịch sai câu);
-   * - tính lại sourceHash; nếu đổi → lưu lại track và ghi lại các bản dịch còn hợp lệ theo hash mới.
+   * - tính lại sourceHash; nếu đổi → lưu lại track (debounce 6s riêng cho ASR để không trễ UI) và ghi lại các bản dịch còn hợp lệ.
    */
   private handleCuesChanged(next: Cue[]): void {
     const old = this.items;
@@ -268,7 +303,11 @@ export class Session {
       this.sourceHash = newHash;
       this.saveLinesBuffer.clear();
       this.cachedLines = {};
-      this.opts.port.send({ type: "cache.saveTrack", track: this.source.track, cues: next, sourceHash: newHash });
+      if (this.source.track.kind === "asr") {
+        this.scheduleAsrTrackSave(next, newHash);
+      } else {
+        this.opts.port.send({ type: "cache.saveTrack", track: this.source.track, cues: next, sourceHash: newHash });
+      }
       const model = this.opts.settings?.gemini?.model;
       const byEngine = new Map<string, Array<[number, string]>>();
       for (const it of updated) {
@@ -281,11 +320,26 @@ export class Session {
       for (const [k, u] of byEngine) this.bufferSaveLines(k, u);
     }
     this.setItems(updated);
-    this.scheduler?.plan(this.getCurrentPlayhead());
+    if (!this.scheduler && this.opts.port && next.length > 0) {
+      this.initScheduler();
+    } else {
+      this.scheduler?.plan(this.getSchedulerPlayhead());
+    }
   }
 
   private getCurrentPlayhead(): number {
     return this.video.currentTime + (this.opts.getOffset?.() ?? 0);
+  }
+
+  /**
+   * Playhead truyền cho Scheduler: với phụ đề trực tiếp (ASR), lùi lại theo `liveLagSec`
+   * để câu mới nhận dạng (có timestamp ở quá khứ vài giây) LUÔN nằm trong cửa sổ Tier-1
+   * và được dịch sang tiếng Việt NGAY LẬP TỨC thay vì bị đẩy xuống hàng đợi Tier-2.
+   */
+  private getSchedulerPlayhead(): number {
+    const t = this.getCurrentPlayhead();
+    const lag = this.source.liveLagSec ?? 0;
+    return lag > 0 ? Math.max(0, t - lag) : t;
   }
 
   private initScheduler(): void {
@@ -311,7 +365,7 @@ export class Session {
       },
     });
 
-    this.scheduler.plan(this.getCurrentPlayhead());
+    this.scheduler.plan(this.getSchedulerPlayhead());
   }
 
   private bufferSaveLines(engineKey: string, updates: Array<[number, string]>): void {
@@ -375,6 +429,7 @@ export class Session {
     }, { signal });
     v.addEventListener("pause", () => {
       this.stopLoop();
+      this.flushAsrTrackSave();
       once();
       this.dubbing?.onPause();
     }, { signal });
@@ -391,7 +446,7 @@ export class Session {
       () => {
         this.dubbing?.onSeeked();
         once();
-        this.scheduler?.onSeeked(this.getCurrentPlayhead());
+        this.scheduler?.onSeeked(this.getSchedulerPlayhead());
       },
       { signal }
     );
@@ -430,7 +485,7 @@ export class Session {
     // Định kỳ mỗi 2s quét lại lịch dịch để bám sát playhead
     this.disposer.interval(() => {
       if (!v.paused && !document.hidden) {
-        this.scheduler?.tick(this.getCurrentPlayhead());
+        this.scheduler?.tick(this.getSchedulerPlayhead());
       }
     }, 2000);
 
@@ -460,7 +515,18 @@ export class Session {
 
   private tick(): void {
     const t = this.getCurrentPlayhead();
-    const item = findSubtitleAtTime(this.items, t);
+    let item = findSubtitleAtTime(this.items, t);
+    if (!item && this.source.liveLagSec && this.source.liveLagSec > 0) {
+      item = findSubtitleAtTime(this.items, Math.max(0, t - this.source.liveLagSec));
+      // Nếu model cục bộ suy luận lâu hơn liveLagSec ở chế độ nghe trực tiếp (vd 3–6s),
+      // vẫn giữ câu mới nhất trên màn hình để người xem không bị hụt dòng vừa dịch xong
+      if (!item && this.source.liveLagSec >= 1.0 && this.items.length > 0) {
+        const latest = this.items[this.items.length - 1];
+        if (t >= latest.start_sec && t - latest.end_sec <= 6.0) {
+          item = latest;
+        }
+      }
+    }
     const newlyTranslated =
       item !== null &&
       this.lastShown !== null &&

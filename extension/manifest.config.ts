@@ -11,13 +11,26 @@ export default defineManifest({
     "unlimitedStorage",
     "declarativeNetRequest",
     "declarativeNetRequestWithHostAccess",
-    "offscreen"
+    "offscreen",
+    "tabCapture",
+    "activeTab"
   ],
   host_permissions: [
     "https://translate.googleapis.com/*",
     "https://generativelanguage.googleapis.com/*",
     "https://speech.platform.bing.com/*",
+    "https://api.groq.com/*",
+    "https://huggingface.co/*",
     "<all_urls>"
+  ],
+  content_security_policy: {
+    extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  web_accessible_resources: [
+    {
+      resources: ["src/asr/host.html", "ort/*"],
+      matches: ["<all_urls>"]
+    }
   ],
   background: {
     service_worker: "src/background/index.ts",

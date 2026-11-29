@@ -6,6 +6,23 @@
 import type { SubtitleMode, TranslateMode } from "./types";
 import type { TtsVoice } from "./messages";
 
+export type AsrProvider = "auto" | "groq" | "gemini" | "local";
+export type AsrCaptureMode = "auto" | "element" | "tab";
+export type AsrSourceLang =
+  | "auto"
+  | "en"
+  | "zh"
+  | "ja"
+  | "ko"
+  | "fr"
+  | "de"
+  | "es"
+  | "ru"
+  | "pt"
+  | "th"
+  | "id";
+export type AsrLocalModel = "auto" | "tiny" | "base";
+
 export interface Settings {
   enabled: boolean; // true
   disabledHosts: string[]; // []
@@ -59,6 +76,26 @@ export interface Settings {
     rateOffset: number; // 0 (%, -20..50, bước 5)
     ttsVolume: number; // 1.0 (0.1..1.0)
     duckingVolume: number; // 0.2 (0.0..1.0 — âm lượng video gốc khi đang đọc)
+  };
+  asr: {
+    /** Hiển thị nút "🎧 Nghe & dịch" trên video không có phụ đề (không bao giờ tự chạy khi chưa bấm) */
+    enabled: boolean; // true
+    /** auto: Groq (nếu có key) -> Gemini (nếu có key) -> Whisper cục bộ trên trình duyệt */
+    provider: AsrProvider; // "auto"
+    /** auto: bắt trực tiếp <video> khi hợp lệ, tự chuyển sang TabCapture khi vướng CORS CDN */
+    captureMode: AsrCaptureMode; // "auto"
+    /** Ngôn ngữ gốc của video (auto = tự nhận diện đa ngôn ngữ) */
+    sourceLang: AsrSourceLang; // "auto"
+    /** Model Whisper cục bộ (auto = WebGPU dùng base, WASM dùng tiny) */
+    localModel: AsrLocalModel; // "auto"
+    /** Model Groq Whisper đám mây */
+    groqModel: string; // "whisper-large-v3-turbo"
+    /** Lưu riêng tại groqApiKey trong chrome.storage.local, không bao giờ nằm trong blob settings */
+    groqApiKey: string; // ""
+    /** Đã đồng ý tải model Whisper cục bộ từ huggingface.co lần đầu hay chưa */
+    modelConsentAccepted: boolean; // false
+    /** Tắt tiếng xuất ra loa khi đang dịch sub (chỉ xem phụ đề im lặng, AI vẫn thu âm ngầm) */
+    muteOutputWhileAsr: boolean; // false
   };
 }
 
@@ -115,6 +152,17 @@ export const DEFAULT_SETTINGS: Settings = {
     rateOffset: 0,
     ttsVolume: 1.0,
     duckingVolume: 0.2,
+  },
+  asr: {
+    enabled: true,
+    provider: "auto",
+    captureMode: "auto",
+    sourceLang: "auto",
+    localModel: "auto",
+    groqModel: "whisper-large-v3-turbo",
+    groqApiKey: "",
+    modelConsentAccepted: false,
+    muteOutputWhileAsr: false,
   },
 };
 
@@ -190,6 +238,23 @@ export function clampSetting(key: LimitKey, value: unknown, fallback: number): n
 const MODES = ["google", "gemini", "hybrid"] as const;
 const SUB_MODES = ["bilingual", "vi", "en", "off"] as const;
 const TTS_VOICES = ["vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"] as const;
+const ASR_PROVIDERS = ["auto", "groq", "gemini", "local"] as const;
+const ASR_CAPTURE_MODES = ["auto", "element", "tab"] as const;
+const ASR_SOURCE_LANGS = [
+  "auto",
+  "en",
+  "zh",
+  "ja",
+  "ko",
+  "fr",
+  "de",
+  "es",
+  "ru",
+  "pt",
+  "th",
+  "id",
+] as const;
+const ASR_LOCAL_MODELS = ["auto", "tiny", "base"] as const;
 const HEX_COLOR = /^#[0-9a-f]{6}$/i;
 
 /**
@@ -204,16 +269,30 @@ export function sanitizeSettings(input: Settings): Settings {
 
   s.enabled = typeof s.enabled === "boolean" ? s.enabled : d.enabled;
   s.disabledHosts = Array.isArray(s.disabledHosts)
-    ? Array.from(new Set(s.disabledHosts.filter((h): h is string => typeof h === "string" && h.trim() !== "").map((h) => h.trim())))
+    ? Array.from(
+        new Set(
+          s.disabledHosts
+            .filter((h): h is string => typeof h === "string" && h.trim() !== "")
+            .map((h) => h.trim())
+        )
+      )
     : [];
   s.mode = (MODES as readonly string[]).includes(s.mode) ? s.mode : d.mode;
-  s.subtitleMode = (SUB_MODES as readonly string[]).includes(s.subtitleMode) ? s.subtitleMode : d.subtitleMode;
+  s.subtitleMode = (SUB_MODES as readonly string[]).includes(s.subtitleMode)
+    ? s.subtitleMode
+    : d.subtitleMode;
   s.targetLang = "vi";
 
   const g = s.gemini;
   g.apiKey = typeof g.apiKey === "string" ? g.apiKey.trim() : "";
-  g.model = typeof g.model === "string" && g.model.trim() ? g.model.trim().replace(/^models\//, "") : d.gemini.model;
-  g.endpoint = typeof g.endpoint === "string" && /^https:\/\/[^\s]+$/i.test(g.endpoint.trim()) ? g.endpoint.trim() : d.gemini.endpoint;
+  g.model =
+    typeof g.model === "string" && g.model.trim()
+      ? g.model.trim().replace(/^models\//, "")
+      : d.gemini.model;
+  g.endpoint =
+    typeof g.endpoint === "string" && /^https:\/\/[^\s]+$/i.test(g.endpoint.trim())
+      ? g.endpoint.trim()
+      : d.gemini.endpoint;
   g.rpm = int("gemini.rpm", g.rpm, d.gemini.rpm);
   g.timeoutTier1Ms = int("gemini.timeoutTier1Ms", g.timeoutTier1Ms, d.gemini.timeoutTier1Ms);
   g.timeoutTier2Ms = int("gemini.timeoutTier2Ms", g.timeoutTier2Ms, d.gemini.timeoutTier2Ms);
@@ -224,18 +303,37 @@ export function sanitizeSettings(input: Settings): Settings {
   s.gtx.gapMs = int("gtx.gapMs", s.gtx.gapMs, d.gtx.gapMs);
   s.gtx.timeoutMs = int("gtx.timeoutMs", s.gtx.timeoutMs, d.gtx.timeoutMs);
 
-  s.style.fontScale = Math.round(clampSetting("style.fontScale", s.style.fontScale, d.style.fontScale) * 100) / 100;
-  s.style.bgOpacity = Math.round(clampSetting("style.bgOpacity", s.style.bgOpacity, d.style.bgOpacity) * 100) / 100;
-  s.style.viColor = typeof s.style.viColor === "string" && HEX_COLOR.test(s.style.viColor) ? s.style.viColor : d.style.viColor;
-  s.style.enColor = typeof s.style.enColor === "string" && HEX_COLOR.test(s.style.enColor) ? s.style.enColor : d.style.enColor;
+  s.style.fontScale =
+    Math.round(clampSetting("style.fontScale", s.style.fontScale, d.style.fontScale) * 100) / 100;
+  s.style.bgOpacity =
+    Math.round(clampSetting("style.bgOpacity", s.style.bgOpacity, d.style.bgOpacity) * 100) / 100;
+  s.style.viColor =
+    typeof s.style.viColor === "string" && HEX_COLOR.test(s.style.viColor)
+      ? s.style.viColor
+      : d.style.viColor;
+  s.style.enColor =
+    typeof s.style.enColor === "string" && HEX_COLOR.test(s.style.enColor)
+      ? s.style.enColor
+      : d.style.enColor;
 
-  s.youtube.hideNativeCaptions = typeof s.youtube.hideNativeCaptions === "boolean" ? s.youtube.hideNativeCaptions : d.youtube.hideNativeCaptions;
-  s.youtube.preferManual = typeof s.youtube.preferManual === "boolean" ? s.youtube.preferManual : d.youtube.preferManual;
-  s.pretranslateWholeTrack = typeof s.pretranslateWholeTrack === "boolean" ? s.pretranslateWholeTrack : d.pretranslateWholeTrack;
+  s.youtube.hideNativeCaptions =
+    typeof s.youtube.hideNativeCaptions === "boolean"
+      ? s.youtube.hideNativeCaptions
+      : d.youtube.hideNativeCaptions;
+  s.youtube.preferManual =
+    typeof s.youtube.preferManual === "boolean" ? s.youtube.preferManual : d.youtube.preferManual;
+  s.pretranslateWholeTrack =
+    typeof s.pretranslateWholeTrack === "boolean"
+      ? s.pretranslateWholeTrack
+      : d.pretranslateWholeTrack;
   s.cache.maxTracks = int("cache.maxTracks", s.cache.maxTracks, d.cache.maxTracks);
   s.cache.maxAgeDays = int("cache.maxAgeDays", s.cache.maxAgeDays, d.cache.maxAgeDays);
-  s.shortcuts.enabled = typeof s.shortcuts.enabled === "boolean" ? s.shortcuts.enabled : d.shortcuts.enabled;
-  s.drive = { autoSidecar: typeof s.drive?.autoSidecar === "boolean" ? s.drive.autoSidecar : d.drive.autoSidecar };
+  s.shortcuts.enabled =
+    typeof s.shortcuts.enabled === "boolean" ? s.shortcuts.enabled : d.shortcuts.enabled;
+  s.drive = {
+    autoSidecar:
+      typeof s.drive?.autoSidecar === "boolean" ? s.drive.autoSidecar : d.drive.autoSidecar,
+  };
   s.deepl = {
     apiKey: typeof s.deepl?.apiKey === "string" ? s.deepl.apiKey.trim() : "",
     enabled: typeof s.deepl?.enabled === "boolean" ? s.deepl.enabled : d.deepl.enabled,
@@ -252,22 +350,54 @@ export function sanitizeSettings(input: Settings): Settings {
     ttsVolume:
       Math.round(clampSetting("tts.ttsVolume", s.tts?.ttsVolume, d.tts.ttsVolume) * 100) / 100,
     duckingVolume:
-      Math.round(clampSetting("tts.duckingVolume", s.tts?.duckingVolume, d.tts.duckingVolume) * 100) /
-      100,
+      Math.round(
+        clampSetting("tts.duckingVolume", s.tts?.duckingVolume, d.tts.duckingVolume) * 100
+      ) / 100,
   };
+
+  s.asr = {
+    enabled: typeof s.asr?.enabled === "boolean" ? s.asr.enabled : d.asr.enabled,
+    provider: (ASR_PROVIDERS as readonly string[]).includes(s.asr?.provider)
+      ? (s.asr.provider as AsrProvider)
+      : d.asr.provider,
+    captureMode: (ASR_CAPTURE_MODES as readonly string[]).includes(s.asr?.captureMode)
+      ? (s.asr.captureMode as AsrCaptureMode)
+      : d.asr.captureMode,
+    sourceLang: (ASR_SOURCE_LANGS as readonly string[]).includes(s.asr?.sourceLang)
+      ? (s.asr.sourceLang as AsrSourceLang)
+      : d.asr.sourceLang,
+    localModel: (ASR_LOCAL_MODELS as readonly string[]).includes(s.asr?.localModel)
+      ? (s.asr.localModel as AsrLocalModel)
+      : d.asr.localModel,
+    groqModel:
+      typeof s.asr?.groqModel === "string" && s.asr.groqModel.trim()
+        ? s.asr.groqModel.trim()
+        : d.asr.groqModel,
+    groqApiKey: typeof s.asr?.groqApiKey === "string" ? s.asr.groqApiKey.trim() : "",
+    modelConsentAccepted:
+      typeof s.asr?.modelConsentAccepted === "boolean"
+        ? s.asr.modelConsentAccepted
+        : d.asr.modelConsentAccepted,
+    muteOutputWhileAsr:
+      typeof s.asr?.muteOutputWhileAsr === "boolean"
+        ? s.asr.muteOutputWhileAsr
+        : d.asr.muteOutputWhileAsr,
+  };
+
   return s;
 }
 
 const SETTINGS_KEY = "settings";
 const API_KEY_KEY = "geminiApiKey";
 const DEEPL_API_KEY_KEY = "deeplApiKey";
+const GROQ_API_KEY_KEY = "groqApiKey";
 
 /**
  * Tải cài đặt từ chrome.storage.local, tự động deep-merge với DEFAULT_SETTINGS
  */
 export interface LoadSettingsOptions {
   /**
-   * Có đọc Gemini/DeepL API key hay không (mặc định true).
+   * Có đọc Gemini/DeepL/Groq API key hay không (mặc định true).
    * Content script PHẢI truyền false: key không bao giờ được đưa vào context của trang (PLAN 3.4).
    */
   includeApiKey?: boolean;
@@ -280,13 +410,14 @@ export async function loadSettings(opts: LoadSettingsOptions = {}): Promise<Sett
   }
 
   const keys = includeApiKey
-    ? [SETTINGS_KEY, API_KEY_KEY, DEEPL_API_KEY_KEY]
+    ? [SETTINGS_KEY, API_KEY_KEY, DEEPL_API_KEY_KEY, GROQ_API_KEY_KEY]
     : [SETTINGS_KEY];
   const data = await chrome.storage.local.get(keys);
   const saved = data[SETTINGS_KEY];
   const settings = sanitizeSettings(deepMerge(DEFAULT_SETTINGS, saved));
   settings.gemini.apiKey = "";
   settings.deepl.apiKey = "";
+  settings.asr.groqApiKey = "";
 
   if (includeApiKey) {
     if (typeof data[API_KEY_KEY] === "string") {
@@ -294,6 +425,9 @@ export async function loadSettings(opts: LoadSettingsOptions = {}): Promise<Sett
     }
     if (typeof data[DEEPL_API_KEY_KEY] === "string") {
       settings.deepl.apiKey = data[DEEPL_API_KEY_KEY].trim();
+    }
+    if (typeof data[GROQ_API_KEY_KEY] === "string") {
+      settings.asr.groqApiKey = data[GROQ_API_KEY_KEY].trim();
     }
   }
 
@@ -316,6 +450,7 @@ export async function saveSettings(partial: Partial<Settings>): Promise<void> {
     ...updated,
     gemini: { ...updated.gemini, apiKey: "" },
     deepl: { ...updated.deepl, apiKey: "" },
+    asr: { ...updated.asr, groqApiKey: "" },
   };
   const payload: Record<string, unknown> = { [SETTINGS_KEY]: toSave };
   if (partial.gemini?.apiKey !== undefined) {
@@ -323,6 +458,9 @@ export async function saveSettings(partial: Partial<Settings>): Promise<void> {
   }
   if (partial.deepl?.apiKey !== undefined) {
     payload[DEEPL_API_KEY_KEY] = updated.deepl.apiKey;
+  }
+  if (partial.asr?.groqApiKey !== undefined) {
+    payload[GROQ_API_KEY_KEY] = updated.asr.groqApiKey;
   }
   await chrome.storage.local.set(payload);
 }
@@ -359,7 +497,10 @@ export function onSettingsChanged(
   ) => {
     if (
       areaName === "local" &&
-      (changes[SETTINGS_KEY] || changes[API_KEY_KEY] || changes[DEEPL_API_KEY_KEY])
+      (changes[SETTINGS_KEY] ||
+        changes[API_KEY_KEY] ||
+        changes[DEEPL_API_KEY_KEY] ||
+        changes[GROQ_API_KEY_KEY])
     ) {
       void loadSettings(opts).then(callback);
     }

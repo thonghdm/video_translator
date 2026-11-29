@@ -1,18 +1,31 @@
 /**
  * SubTrans Extension — Xử lý kết nối và thông điệp trong Background (Messaging)
- * Phù hợp với Mục 6.2 và Phase 2 & Phase 3 của PLAN.md
+ * Phù hợp với Mục 6.2 và Phase 2, Phase 3 & Phase 10 (ASR) của PLAN.md
  */
 
 import type { B2C, BreakerView, C2B, UiReq } from "../shared/messages";
 import type { TranslationRouter } from "./router";
 import { GeminiEngine } from "./engines/gemini";
 import { DeepLEngine } from "./engines/deepl";
+import { GroqAsrEngine, type AsrTranscriptionOutput } from "./engines/groqAsr";
+import type { GeminiAsrEngine } from "./engines/geminiAsr";
+import {
+  CanceledError,
+  DisabledError,
+  classifyErr,
+  retryAfterOf,
+} from "./engines/errors";
 import { synthesizeEdgeTts } from "./engines/edgeTts";
 import type { CircuitBreaker } from "../shared/breaker";
 import type { StateManager } from "./state";
 import { apiFetch, createTimeoutSignal } from "./engines/http";
 import type { SubtransDB } from "./cache/db";
 import type { DriveSidecarService } from "./drive/sidecarService";
+import type {
+  AsrCoordinatorService,
+  OffscreenBgAsrMessage,
+  OffscreenBgPrebufferMessage,
+} from "./asr/tabCaptureService";
 import { acknowledgeUpdate } from "./updates";
 
 /** postMessage an toàn: port có thể đã ngắt (tab đóng, content reload) → bỏ qua, không ném lỗi */
@@ -23,6 +36,12 @@ export function safePost(port: chrome.runtime.Port, msg: B2C): boolean {
   } catch {
     return false;
   }
+}
+
+export interface MessagingAsrDeps {
+  groq: GroqAsrEngine;
+  geminiAsr: GeminiAsrEngine;
+  coordinator: AsrCoordinatorService;
 }
 
 export class MessagingHub {
@@ -40,14 +59,10 @@ export class MessagingHub {
     private db: SubtransDB,
     private getCachePolicy?: () => Promise<{ maxTracks: number; maxAgeDays: number }>,
     private driveSidecar?: DriveSidecarService,
-    private deeplBreaker?: CircuitBreaker
+    private deeplBreaker?: CircuitBreaker,
+    private asrDeps?: MessagingAsrDeps
   ) {}
 
-  /**
-   * PHẢI được gọi ĐỒNG BỘ ở top-level của service worker (MV3): nếu SW được đánh thức bởi
-   * onConnect/onMessage mà listener chưa được đăng ký trong lượt chạy đầu tiên, event đó bị MẤT.
-   * Việc khởi tạo bất đồng bộ (restore state, settings) truyền vào qua `ready`.
-   */
   public init(ready: Promise<void> = Promise.resolve()): void {
     this.ready = ready.catch((err) => {
       if (import.meta.env.DEV) console.warn("[SubTrans] SW init lỗi:", err);
@@ -66,7 +81,6 @@ export class MessagingHub {
       const portInFlight = new Map<string, AbortController>();
       this.inFlightByPort.set(port, portInFlight);
 
-      // Gửi trạng thái ban đầu cho port mới kết nối (sau khi state đã được restore)
       void this.ready.then(() => this.sendPortStatus(port));
 
       port.onMessage.addListener((msg: C2B) => {
@@ -77,7 +91,7 @@ export class MessagingHub {
 
       port.onDisconnect.addListener(() => {
         this.activePorts.delete(port);
-        // Hủy tất cả các request đang chạy của port này
+        this.asrDeps?.coordinator.onPortDisconnect(port);
         for (const controller of portInFlight.values()) {
           controller.abort(new Error("Port disconnected"));
         }
@@ -86,21 +100,39 @@ export class MessagingHub {
       });
     });
 
-    // 2. Lắng nghe thông điệp từ Popup/Options (UiReq)
+    // 2. Lắng nghe thông điệp từ Popup/Options (UiReq) và Offscreen ASR
     chrome.runtime.onMessage.addListener(
-      (msg: UiReq, _sender, sendResponse: (response: unknown) => void) => {
+      (
+        msg: UiReq | OffscreenBgAsrMessage | OffscreenBgPrebufferMessage,
+        _sender,
+        sendResponse: (response: unknown) => void
+      ) => {
+        if (!msg || typeof msg !== "object") {
+          return false;
+        }
+        const target = (msg as { target?: string }).target;
         if (
-          !msg ||
-          typeof msg !== "object" ||
-          (msg as { target?: string }).target === "subtrans-offscreen-tts"
+          target === "subtrans-offscreen-tts" ||
+          target === "subtrans-offscreen-asr" ||
+          target === "subtrans-offscreen-prebuffer"
         ) {
           return false;
         }
+        if (target === "subtrans-bg-asr") {
+          this.asrDeps?.coordinator.handleOffscreenMessage(msg as OffscreenBgAsrMessage);
+          return false;
+        }
+        if (target === "subtrans-bg-prebuffer") {
+          this.asrDeps?.coordinator.handleOffscreenPrebufferMessage(
+            msg as OffscreenBgPrebufferMessage
+          );
+          return false;
+        }
+
         this.ready
-          .then(() => this.handleUiMessage(msg))
+          .then(() => this.handleUiMessage(msg as UiReq))
           .then((res) => sendResponse(res))
           .catch((err) => sendResponse({ ok: false, error: String(err) }));
-        // return true để Chrome giữ kênh trả lời bất đồng bộ
         return true;
       }
     );
@@ -163,7 +195,7 @@ export class MessagingHub {
       }
 
       case "fetchText": {
-        this.handleFetchText(msg.reqId, msg.url, port);
+        void this.handleFetchText(msg.reqId, msg.url, port);
         break;
       }
 
@@ -174,21 +206,19 @@ export class MessagingHub {
             if (track && track.sourceHash === msg.sourceHash) {
               await this.db.touchTrack(msg.trackKey);
               const lines = await this.db.getLines(msg.trackKey, msg.sourceHash);
-              const reply: B2C = {
+              safePost(port, {
                 type: "cache.loaded",
                 reqId: msg.reqId,
                 hit: true,
                 cues: track.cues,
                 lines,
-              };
-              safePost(port, reply);
+              });
             } else {
-              const reply: B2C = {
+              safePost(port, {
                 type: "cache.loaded",
                 reqId: msg.reqId,
                 hit: false,
-              };
-              safePost(port, reply);
+              });
             }
           })
           .catch((err) => {
@@ -288,14 +318,203 @@ export class MessagingHub {
         break;
       }
 
+      case "asr.claim": {
+        this.asrDeps?.coordinator.claim(port);
+        break;
+      }
+
+      case "asr.release": {
+        this.asrDeps?.coordinator.release(port);
+        break;
+      }
+
+      case "asr.tabCapture.start": {
+        if (!this.asrDeps) {
+          safePost(port, {
+            type: "asr.tabCapture.started",
+            reqId: msg.reqId,
+            ok: false,
+            error: "Dịch vụ ASR chưa khởi tạo",
+          });
+          break;
+        }
+        void this.asrDeps.coordinator.startTabCapture(
+          port,
+          msg.reqId,
+          msg.streamId,
+          Boolean(msg.muted)
+        );
+        break;
+      }
+
+      case "asr.tabCapture.setMute": {
+        void this.asrDeps?.coordinator.setTabCaptureMute(port, msg.muted);
+        break;
+      }
+
+      case "asr.tabCapture.stop": {
+        void this.asrDeps?.coordinator.stopTabCapture(port);
+        break;
+      }
+
+      case "asr.prebuffer.start": {
+        if (!this.asrDeps) {
+          safePost(port, {
+            type: "asr.prebuffer.started",
+            reqId: msg.reqId,
+            ok: false,
+            reason: "Dịch vụ ASR chưa khởi tạo",
+          });
+          break;
+        }
+        void this.asrDeps.coordinator.startPrebuffer(port, {
+          reqId: msg.reqId,
+          url: msg.url,
+          candidateHlsUrls: msg.candidateHlsUrls,
+          playheadSec: msg.playheadSec,
+          gen: msg.gen,
+        });
+        break;
+      }
+
+      case "asr.prebuffer.playhead": {
+        this.asrDeps?.coordinator.updatePrebufferPlayhead(
+          port,
+          msg.playheadSec,
+          msg.gen,
+          msg.queueDepth ?? 0
+        );
+        break;
+      }
+
+      case "asr.prebuffer.stop": {
+        void this.asrDeps?.coordinator.stopPrebuffer(port);
+        break;
+      }
+
+      case "asr.transcribe": {
+        const controller = new AbortController();
+        portInFlight.set(msg.reqId, controller);
+        void this.handleAsrTranscribe(port, msg, controller.signal).finally(() => {
+          portInFlight.delete(msg.reqId);
+        });
+        break;
+      }
+
       default:
         break;
     }
   }
 
-  /**
-   * Tải nội dung text từ URL (chỉ nhận http/https, giới hạn tối đa 2MB, timeout 10s)
-   */
+  private async handleAsrTranscribe(
+    port: chrome.runtime.Port,
+    msg: Extract<C2B, { type: "asr.transcribe" }>,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (!this.asrDeps) {
+      safePost(port, {
+        type: "asr.transcribe.result",
+        reqId: msg.reqId,
+        ok: false,
+        error: { kind: "disabled", message: "Chưa khởi tạo dịch vụ Cloud ASR" },
+      });
+      return;
+    }
+
+    const { groq, geminiAsr } = this.asrDeps;
+    const providers: Array<"groq" | "gemini"> = [];
+
+    if (msg.provider === "groq") {
+      providers.push("groq");
+    } else if (msg.provider === "gemini") {
+      providers.push("gemini");
+    } else {
+      if (groq.hasKey()) providers.push("groq");
+      if (geminiAsr.hasKey()) providers.push("gemini");
+    }
+
+    if (providers.length === 0) {
+      safePost(port, {
+        type: "asr.transcribe.result",
+        reqId: msg.reqId,
+        ok: false,
+        error: {
+          kind: "disabled",
+          message:
+            msg.provider === "groq"
+              ? "Chưa nhập Groq API key trong Popup SubTrans"
+              : msg.provider === "gemini"
+              ? "Chưa nhập Gemini API key trong Popup SubTrans"
+              : "Chưa có Groq hoặc Gemini API key",
+        },
+      });
+      return;
+    }
+
+    let lastErr: unknown = null;
+    for (const p of providers) {
+      if (signal.aborted) {
+        safePost(port, {
+          type: "asr.transcribe.result",
+          reqId: msg.reqId,
+          ok: false,
+          error: { kind: "canceled", message: "Đã hủy nhận dạng" },
+        });
+        return;
+      }
+      try {
+        let out: AsrTranscriptionOutput;
+        if (p === "groq") {
+          out = await groq.transcribe({
+            wavBase64: msg.wavBase64,
+            lang: msg.lang,
+            promptHint: msg.promptHint,
+            signal,
+          });
+        } else {
+          out = await geminiAsr.transcribe({
+            wavBase64: msg.wavBase64,
+            lang: msg.lang,
+            signal,
+          });
+        }
+        safePost(port, {
+          type: "asr.transcribe.result",
+          reqId: msg.reqId,
+          ok: true,
+          text: out.text,
+          detectedLang: out.detectedLang,
+          segments: out.segments,
+          providerUsed: p,
+        });
+        return;
+      } catch (err: unknown) {
+        if (err instanceof CanceledError || signal.aborted) {
+          safePost(port, {
+            type: "asr.transcribe.result",
+            reqId: msg.reqId,
+            ok: false,
+            error: { kind: "canceled", message: "Đã hủy nhận dạng" },
+          });
+          return;
+        }
+        lastErr = err;
+      }
+    }
+
+    const errObj = lastErr ?? new DisabledError("Không thể nhận dạng giọng nói");
+    safePost(port, {
+      type: "asr.transcribe.result",
+      reqId: msg.reqId,
+      ok: false,
+      error: {
+        kind: classifyErr(errObj),
+        message: (errObj as Error)?.message || String(errObj),
+        retryAfterMs: retryAfterOf(errObj),
+      },
+    });
+  }
+
   private async handleFetchText(
     reqId: string,
     url: string,
@@ -315,29 +534,26 @@ export class MessagingHub {
         }
 
         const text = await res.text();
-        // Kiểm tra kích thước tối đa 2MB
         if (text.length > 2 * 1024 * 1024) {
           throw new Error("Dung lượng vượt quá giới hạn 2MB");
         }
 
-        const reply: B2C = {
+        safePost(port, {
           type: "fetchText.result",
           reqId,
           ok: true,
           text,
-        };
-        safePost(port, reply);
+        });
       } finally {
         cleanup();
       }
     } catch (err: unknown) {
-      const reply: B2C = {
+      safePost(port, {
         type: "fetchText.result",
         reqId,
         ok: false,
         error: (err as Error)?.message || String(err),
-      };
-      safePost(port, reply);
+      });
     }
   }
 
@@ -366,10 +582,19 @@ export class MessagingHub {
           ok: true,
           breakers,
           geminiReady: this.geminiEngine.isAvailable(),
+          cloudAsrReady: Boolean(
+            this.asrDeps?.groq.hasKey() ||
+              (typeof this.geminiEngine.hasKey === "function"
+                ? this.geminiEngine.hasKey()
+                : this.geminiEngine.isAvailable())
+          ),
         };
       }
       case "deepl.test": {
         return await DeepLEngine.testConnection(msg.apiKey);
+      }
+      case "groq.test": {
+        return await GroqAsrEngine.testConnection(msg.apiKey);
       }
       case "gemini.test": {
         return await GeminiEngine.testConnection(
@@ -389,7 +614,6 @@ export class MessagingHub {
       }
       case "cache.clear": {
         await this.db.clear(msg.trackKey);
-        // Xóa toàn bộ cache → xóa luôn cache cụm từ trong RAM của router
         if (!msg.trackKey) this.router.clearPhraseCache?.();
         return { ok: true };
       }
@@ -428,18 +652,15 @@ export class MessagingHub {
   }
 
   private sendPortStatus(port: chrome.runtime.Port): void {
-    const apiView: BreakerView = {
-      blocked: this.gtxBreaker.blocked(),
-      until: this.gtxBreaker.getBlockedUntil(),
-    };
-    const cloudView: BreakerView = {
-      blocked: this.geminiBreaker.blocked(),
-      until: this.geminiBreaker.getBlockedUntil(),
-    };
-
     const breakers: { api: BreakerView; cloud: BreakerView; deepl?: BreakerView } = {
-      api: apiView,
-      cloud: cloudView,
+      api: {
+        blocked: this.gtxBreaker.blocked(),
+        until: this.gtxBreaker.getBlockedUntil(),
+      },
+      cloud: {
+        blocked: this.geminiBreaker.blocked(),
+        until: this.geminiBreaker.getBlockedUntil(),
+      },
     };
     if (this.deeplBreaker) {
       breakers.deepl = {
@@ -448,12 +669,16 @@ export class MessagingHub {
       };
     }
 
-    const statusMsg: B2C = {
+    safePost(port, {
       type: "status",
       breakers,
       geminiReady: this.geminiEngine.isAvailable(),
-    };
-
-    safePost(port, statusMsg);
+      cloudAsrReady: Boolean(
+        this.asrDeps?.groq.hasKey() ||
+          (typeof this.geminiEngine.hasKey === "function"
+            ? this.geminiEngine.hasKey()
+            : this.geminiEngine.isAvailable())
+      ),
+    });
   }
 }

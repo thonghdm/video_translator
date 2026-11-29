@@ -1,8 +1,6 @@
 /**
- * SubTrans Extension — Điểm vào content script (ISOLATED world, mọi frame) — PLAN 4.11 & Phase 5
- * Luồng: settings → dò video → adapter (YouTube / HTML5) → overlay + session.
- * Phase 5: Hỗ trợ adapter YouTube, bắt timedtext, tự fetch json3 trong MAIN world,
- * ẩn CC gốc theo cài đặt hideNativeCaptions, phát hiện quảng cáo và chuyển trang SPA.
+ * SubTrans Extension — Điểm vào content script (ISOLATED world, mọi frame) — PLAN 4.11, Phase 5 & Phase 10 ASR
+ * Luồng: settings → dò video → adapter (YouTube / Course / HTML5) → overlay + session (hoặc Nghe & Dịch trực tiếp ASR).
  */
 
 import {
@@ -42,6 +40,7 @@ import type {
   SidecarMode,
 } from "../shared/driveTypes";
 import { PAIR_MIN_RATIO } from "../shared/subtitlePair";
+import type { LiveAsrHandle } from "./asr/asrMain";
 
 const log = (...args: unknown[]) => {
   if (import.meta.env.DEV) console.log("[SubTrans]", ...args);
@@ -51,18 +50,20 @@ function isEditable(el: EventTarget | null | undefined): boolean {
   if (!el || !(el instanceof HTMLElement)) return false;
   const tag = el.tagName.toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") return true;
-  return el.isContentEditable || el.getAttribute("contenteditable") === "true" || el.getAttribute("role") === "textbox";
+  return (
+    el.isContentEditable ||
+    el.getAttribute("contenteditable") === "true" ||
+    el.getAttribute("role") === "textbox"
+  );
 }
 
-/**
- * Người dùng đang gõ chữ? Dùng composedPath() vì e.target bị "retarget" về host khi ô nhập nằm trong
- * Shadow DOM (ví dụ ô bình luận/tìm kiếm của nhiều trang) — chỉ xét e.target sẽ chặn nhầm phím khi gõ.
- */
 export function isTypingEvent(e: Pick<KeyboardEvent, "target" | "composedPath">): boolean {
   const path = typeof e.composedPath === "function" ? e.composedPath() : [];
   if (path.length > 0) return path.some((n) => isEditable(n));
   return isEditable(e.target);
 }
+
+export type SessionOrigin = "adapter" | "sidecar" | "user" | "asr" | null;
 
 export class ContentController {
   private settings!: Settings;
@@ -72,15 +73,16 @@ export class ContentController {
   private port: BackgroundPort | null = null;
   private store: OverlayStore | null = null;
   private session: Session | null = null;
-  /** View của video hiện tại (store + overlay + native fallback + theo dõi quảng cáo) — tạo ĐÚNG 1 lần mỗi video */
-  private view: { store: OverlayStore; overlay: OverlayHost; native: NativeTrackFallback } | null = null;
-  /** Scope riêng của session: đổi nguồn phụ đề (nhập file) chỉ thay session, KHÔNG tạo overlay mới */
+  private view: { store: OverlayStore; overlay: OverlayHost; native: NativeTrackFallback } | null =
+    null;
   private sessionScope: Disposer | null = null;
   private currentVideo: HTMLVideoElement | null = null;
   private generation = 0;
   private offset = 0;
-  private sessionOrigin: "adapter" | "sidecar" | "user" | null = null;
-  /** null = đã xác định là không có, không hỏi lại */
+  private sessionOrigin: SessionOrigin = null;
+  private asrHandle: LiveAsrHandle | null = null;
+  private asrStarting = false;
+  private pendingAsrToggleOpts: { forceTabCapture?: boolean; streamId?: string } | null = null;
   private sidecarCache = new Map<
     string,
     {
@@ -98,25 +100,44 @@ export class ContentController {
       onSettingsChanged((s) => this.applySettings(s), { includeApiKey: false })
     );
 
-    // Lắng nghe các thông điệp từ Popup (tab.status, tab.export)
+    // Lắng nghe các thông điệp từ Popup (tab.status, tab.export, tab.asr.toggle)
     if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-      const onPopupMessage = (msg: PopupToTab, _sender: unknown, sendResponse: (res: unknown) => void) => {
-          if (!msg || typeof msg !== "object") return;
-          // Content script chạy ở MỌI frame (all_frames). Popup chỉ nhận câu trả lời ĐẦU TIÊN, nên frame
-          // không có session KHÔNG được trả lời — nếu không, iframe quảng cáo/chat sẽ báo "không có video".
-          // Không frame nào có session → popup nhận lastError → hiển thị "chưa có video được hỗ trợ".
+      const onPopupMessage = (
+        msg: PopupToTab,
+        _sender: unknown,
+        sendResponse: (res: unknown) => void
+      ) => {
+        if (!msg || typeof msg !== "object") return;
+        // Frame không có video và không có session thì TUYỆT ĐỐI không trả lời để nhường frame chứa video!
+        if (!this.session && !this.currentVideo) return;
+
+        if (msg.type === "tab.status") {
+          sendResponse(this.getTabStatus());
+          return false;
+        }
+        if (msg.type === "tab.asr.toggle") {
+          if (!this.currentVideo) return;
+          void this.toggleAsr({
+            forceTabCapture: msg.forceTabCapture,
+            streamId: msg.streamId,
+          });
+          sendResponse({ ok: true });
+          return false;
+        }
+        if (msg.type === "tab.asr.setMute") {
+          if (!this.currentVideo) return;
+          this.setAsrOutputMuted(msg.muted);
+          sendResponse({ ok: true });
+          return false;
+        }
+        if (msg.type === "tab.export") {
           if (!this.session) return;
-          if (msg.type === "tab.status") {
-            sendResponse(this.getTabStatus());
-            return false;
-          }
-          if (msg.type === "tab.export") {
-            const ok = this.handleExport(msg.format, msg.mode);
-            sendResponse({ ok });
-            return false;
-          }
-          return undefined;
-        };
+          const ok = this.handleExport(msg.format, msg.mode);
+          sendResponse({ ok });
+          return false;
+        }
+        return undefined;
+      };
       chrome.runtime.onMessage.addListener(onPopupMessage);
       this.root.add(() => chrome.runtime.onMessage.removeListener?.(onPopupMessage));
     }
@@ -124,7 +145,7 @@ export class ContentController {
     if (isEnabledFor(this.settings, location.hostname)) this.activate();
   }
 
-  public getSessionOrigin(): "adapter" | "sidecar" | "user" | null {
+  public getSessionOrigin(): SessionOrigin {
     return this.sessionOrigin;
   }
 
@@ -144,10 +165,26 @@ export class ContentController {
     this.onVideo(video);
   }
 
-  /** Dọn toàn bộ (listener, overlay, session, port) — dùng khi content script được nạp lại trên cùng trang */
+  public toggleAsrForTest(opts?: { forceTabCapture?: boolean; streamId?: string }): Promise<void> {
+    return this.toggleAsr(opts);
+  }
+
   public dispose(): void {
     this.deactivate();
     this.root.disposeAll();
+  }
+
+  private computeAsrAvailable(): boolean {
+    if (!this.currentVideo) return false;
+    if (!this.settings.asr?.enabled) return false;
+    // Chỉ hiện nút ASR khi chưa có nguồn phụ đề thật (hoặc đang chạy chính ASR)
+    return !this.session || this.sessionOrigin === "asr";
+  }
+
+  private refreshAsrAvailability(): void {
+    this.store?.setState({
+      asrAvailable: this.computeAsrAvailable(),
+    });
   }
 
   private applySettings(next: Settings): void {
@@ -156,14 +193,19 @@ export class ContentController {
     const isOn = isEnabledFor(next, location.hostname);
     if (wasOn && !isOn) return this.deactivate();
     if (!wasOn && isOn) return this.activate();
+    if (!next.asr?.enabled && (this.asrHandle || this.sessionOrigin === "asr")) {
+      this.stopAsr();
+    }
     if (this.store) {
       this.store.setState({
         mode: next.subtitleMode,
         style: next.style,
         ttsEnabled: next.tts.enabled,
+        asrAvailable: this.computeAsrAvailable(),
       });
       this.session?.onModeChanged(next.subtitleMode);
     }
+    this.asrHandle?.onSettingsChanged(next);
     this.session?.onSettingsChanged(next);
     this.updateNativeCaptions();
   }
@@ -179,8 +221,6 @@ export class ContentController {
       this.port = null;
     });
 
-    // YouTube là SPA: cùng 1 thẻ <video> phát nhiều video. Theo dõi đổi videoId trên MỌI trang YouTube
-    // (kể cả khi vào từ trang chủ), không phụ thuộc trang lúc kích hoạt.
     if (isYouTubeHost(location.hostname)) {
       const offNav = watchYouTubeNavigation((videoId) => {
         log("YouTube đổi video →", videoId);
@@ -190,11 +230,8 @@ export class ContentController {
       d.add(offNav);
     }
 
-    // Đăng ký phím tắt bàn phím (V: đổi chế độ phụ đề, G/H: chỉnh lệch thời gian)
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!this.settings.shortcuts?.enabled) return;
-      // Chỉ khi frame này đang có phụ đề — nếu không, V/G/H sẽ bị chặn trên MỌI trang web
-      // (Gmail, GitHub, trình soạn thảo... đều dùng các phím này).
       if (!this.session || !this.store || !this.store.getState().hasTrack) return;
       if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
       if (isTypingEvent(e)) return;
@@ -235,7 +272,7 @@ export class ContentController {
     const labels: Record<SubtitleMode, string> = {
       bilingual: "Song ngữ",
       vi: "Chỉ tiếng Việt",
-      en: "Chỉ tiếng Anh",
+      en: "Chỉ bản gốc",
       off: "Tắt phụ đề",
     };
 
@@ -248,6 +285,131 @@ export class ContentController {
     this.store?.setState({ ttsEnabled: next });
     this.store?.flashToast(next ? "Thuyết minh: Bật" : "Thuyết minh: Tắt");
     void saveSettings({ tts: { ...this.settings.tts, enabled: next } });
+  }
+
+  private async toggleAsr(opts?: { forceTabCapture?: boolean; streamId?: string }): Promise<void> {
+    const video = this.currentVideo;
+    const scope = this.videoScope;
+    if (!video || !scope || !this.active) return;
+
+    // Nếu đang chạy hoặc đang ở hộp thoại xác nhận -> bấm lần nữa sẽ dừng
+    const curState = this.store?.getState().asr.state;
+    if (this.asrHandle || curState === "confirm" || curState === "loading") {
+      this.stopAsr();
+      this.store?.flashToast("Đã dừng dịch sub trực tiếp");
+      return;
+    }
+
+    if (this.asrStarting) return;
+    if (!this.settings.asr?.enabled) return;
+    // Không chạy ASR đè lên nguồn phụ đề thật đã có sẵn (L1/L4)
+    if (this.session && this.sessionOrigin !== "asr") return;
+
+    this.pendingAsrToggleOpts = opts ?? null;
+    const adapter = this.pickAdapter();
+    const view = this.ensureView(video, adapter, scope);
+    const gen = this.generation;
+    this.asrStarting = true;
+
+    try {
+      // Nạp lười (L5): chỉ tải module ASR khi người dùng thực sự bấm nút!
+      const { startLiveAsr } = await import("./asr/asrMain");
+      if (gen !== this.generation || !this.active) return;
+
+      const handle = await startLiveAsr({
+        video,
+        port: this.getPort(),
+        store: view.store,
+        getSettings: () => this.settings,
+        platform: isYouTubeHost(location.hostname) ? "youtube" : "web",
+        forceTabCapture: opts?.forceTabCapture,
+        explicitStreamId: opts?.streamId,
+        onAttachSource: (asrSource) => {
+          if (gen !== this.generation) return;
+          this.startSession(video, adapter, asrSource, scope, gen, "asr");
+          this.refreshAsrAvailability();
+        },
+        onStopped: () => {
+          this.asrHandle = null;
+          if (this.sessionOrigin === "asr") {
+            this.sessionScope?.disposeAll();
+            this.sessionScope = null;
+            this.session = null;
+            this.sessionOrigin = null;
+            this.store?.setState({ hasTrack: false, item: null });
+          }
+          this.refreshAsrAvailability();
+        },
+      });
+
+      if (gen !== this.generation) {
+        handle?.stop(true);
+        return;
+      }
+      this.asrHandle = handle;
+      this.refreshAsrAvailability();
+    } catch (err: unknown) {
+      const msg = (err as Error)?.message || "Không bật được Nghe & Dịch";
+      view.store.setState({ asr: { state: "error", note: msg } });
+      view.store.flashToast(msg, 3500);
+    } finally {
+      this.asrStarting = false;
+    }
+  }
+
+  private async handleConfirmModelDownload(accepted: boolean): Promise<void> {
+    if (!accepted) {
+      this.pendingAsrToggleOpts = null;
+      this.store?.setState({ asr: { state: "off" } });
+      return;
+    }
+    const savedOpts = this.pendingAsrToggleOpts ?? undefined;
+    this.pendingAsrToggleOpts = null;
+    this.settings = {
+      ...this.settings,
+      asr: { ...this.settings.asr, modelConsentAccepted: true },
+    };
+    await saveSettings({
+      asr: { ...this.settings.asr, modelConsentAccepted: true },
+    });
+    this.store?.setState({ asr: { state: "off" } });
+    await this.toggleAsr(savedOpts);
+  }
+
+  private setAsrOutputMuted(muted: boolean): void {
+    this.asrHandle?.setOutputMuted(muted);
+    this.store?.flashToast(
+      muted
+        ? "Đã tắt tiếng loa (chỉ xem sub im lặng)"
+        : "Đã bật lại tiếng video"
+    );
+    void saveSettings({
+      asr: { ...this.settings.asr, muteOutputWhileAsr: muted },
+    });
+  }
+
+  private toggleAsrOutputMuted(): void {
+    const cur = Boolean(this.store?.getState().asr.outputMuted);
+    this.setAsrOutputMuted(!cur);
+  }
+
+  /** Dừng toàn bộ ASR, terminate Worker & gỡ iframe, giữ nguyên AudioContext của thẻ video (L3) */
+  public stopAsr(): void {
+    const h = this.asrHandle;
+    this.asrHandle = null;
+    this.pendingAsrToggleOpts = null;
+    h?.stop(false);
+    if (this.sessionOrigin === "asr") {
+      this.sessionScope?.disposeAll();
+      this.sessionScope = null;
+      this.session = null;
+      this.sessionOrigin = null;
+      this.store?.setState({ hasTrack: false, item: null });
+    }
+    if (this.store && this.store.getState().asr.state !== "off") {
+      this.store.setState({ asr: { state: "off" } });
+    }
+    this.refreshAsrAvailability();
   }
 
   private adjustOffset(delta: number): void {
@@ -315,6 +477,10 @@ export class ContentController {
       this.store?.flashToast("File không có dòng phụ đề hợp lệ (.srt/.vtt)");
       return false;
     }
+    // L4: Nguồn phụ đề thật (nhập file / Drive sidecar) luôn ưu tiên dừng ASR trước
+    if (this.asrHandle || this.sessionOrigin === "asr") {
+      this.stopAsr();
+    }
     this.startSession(video, this.pickAdapter(), source, scope, gen, origin);
     this.store?.flashToast(okToast);
     return true;
@@ -328,7 +494,7 @@ export class ContentController {
     try {
       if (file.size > 5 * 1024 * 1024) throw new Error("File quá lớn (> 5MB)");
       const source = await ImportedSubtitleSource.fromFile(file);
-      if (gen !== this.generation) return; // người dùng đã chuyển video trong lúc đọc file
+      if (gen !== this.generation) return;
       await this.startImported(source, "user", `Đã nạp phụ đề: ${file.name}`);
     } catch (err) {
       this.store?.flashToast(`Lỗi đọc file phụ đề${err instanceof Error ? `: ${err.message}` : ""}`);
@@ -336,16 +502,19 @@ export class ContentController {
     }
   }
 
-  /**
-   * Video chưa có phụ đề: chỉ dựng view để người dùng có thể "Nhập .srt/.vtt" từ MiniToolbar
-   * (toolbar chỉ hiện khi rê chuột lên video) — KHÔNG hiện thông báo thường trực trên mọi video của mọi trang.
-   */
-  private mountOverlayWithoutSession(video: HTMLVideoElement, adapter: SiteAdapter, scope: Disposer): void {
+  private mountOverlayWithoutSession(
+    video: HTMLVideoElement,
+    adapter: SiteAdapter,
+    scope: Disposer
+  ): void {
     const view = this.ensureView(video, adapter, scope);
-    view.store.setState({ hasTrack: false, message: null });
+    view.store.setState({
+      hasTrack: false,
+      message: null,
+      asrAvailable: this.computeAsrAvailable(),
+    });
   }
 
-  /** Dựng view cho video (1 lần). Dọn theo scope của video. */
   private ensureView(video: HTMLVideoElement, adapter: SiteAdapter, scope: Disposer) {
     if (this.view) return this.view;
     const store = (this.store = new OverlayStore({
@@ -353,6 +522,7 @@ export class ContentController {
       style: this.settings.style,
       offset: this.offset,
       ttsEnabled: this.settings.tts.enabled,
+      asrAvailable: this.computeAsrAvailable(),
     }));
     const native = new NativeTrackFallback(video);
     native.setOffset(this.offset);
@@ -367,8 +537,10 @@ export class ContentController {
       onOffsetChange: (delta) => this.adjustOffset(delta),
       onOffsetReset: () => this.resetOffset(),
       onToggleTts: () => this.toggleTts(),
+      onToggleAsr: () => void this.toggleAsr(),
+      onToggleAsrMuteOutput: () => this.toggleAsrOutputMuted(),
+      onConfirmModelDownload: (accepted) => void this.handleConfirmModelDownload(accepted),
     });
-    // Ẩn overlay khi YouTube đang phát quảng cáo (ad-showing)
     if (typeof adapter.isAdPlaying === "function") {
       const checkAd = () => store.setState({ visible: !(adapter.isAdPlaying?.() ?? false) });
       checkAd();
@@ -384,8 +556,8 @@ export class ContentController {
     return view;
   }
 
-
   private deactivate(): void {
+    this.stopAsr();
     this.active?.disposeAll();
     this.active = null;
     log("đã tắt trên", location.hostname);
@@ -435,6 +607,7 @@ export class ContentController {
   }
 
   private teardownVideo(): void {
+    this.stopAsr();
     this.generation++;
     this.currentVideo = null;
     this.offset = 0;
@@ -443,7 +616,7 @@ export class ContentController {
     this.session = null;
     this.sessionOrigin = null;
     this.sessionScope = null;
-    this.videoScope?.disposeAll(); // dọn session, overlay, native, theo dõi quảng cáo
+    this.videoScope?.disposeAll();
     this.videoScope = null;
     this.view = null;
     this.store?.dispose();
@@ -451,12 +624,21 @@ export class ContentController {
   }
 
   private getTabStatus(): TabStatus {
+    const asrView = this.store?.getState().asr;
     if (!this.session) {
       return {
         active: false,
+        hasVideo: Boolean(this.currentVideo),
+        platform: isYouTubeHost(location.hostname) ? "youtube" : "web",
+        title: document.title,
         total: 0,
         translated: 0,
         byEngine: { api: 0, cloud: 0 },
+        message: asrView?.note || this.store?.getState().message || undefined,
+        asrState: asrView?.state ?? "off",
+        asrBackend: asrView?.backend,
+        asrCaptureMode: asrView?.captureMode,
+        asrOutputMuted: Boolean(asrView?.outputMuted),
       };
     }
 
@@ -475,12 +657,18 @@ export class ContentController {
 
     return {
       active: true,
-      platform: this.session.track?.platform || (isYouTubeHost(location.hostname) ? "youtube" : "web"),
+      hasVideo: true,
+      platform:
+        this.session.track?.platform || (isYouTubeHost(location.hostname) ? "youtube" : "web"),
       title: this.session.track?.title || document.title,
       total: items.length,
       translated,
       byEngine: { api: apiCount, cloud: cloudCount },
-      message: this.store?.getState().message || undefined,
+      message: asrView?.note || this.store?.getState().message || undefined,
+      asrState: asrView?.state ?? "off",
+      asrBackend: asrView?.backend,
+      asrCaptureMode: asrView?.captureMode,
+      asrOutputMuted: Boolean(asrView?.outputMuted),
     };
   }
 
@@ -521,8 +709,9 @@ export class ContentController {
     let running = false;
     let again = false;
     const trySetup = async (): Promise<void> => {
-      if (gen !== this.generation || this.session) return;
-      // Không chạy chồng: lần gọi đến khi đang chạy sẽ được chạy lại 1 lần sau đó
+      // L4: Nếu đang chạy nguồn thật (adapter / sidecar / user) thì giữ nguyên;
+      // riêng khi đang chạy ASR thì VẪN kiểm tra listSources để ưu tiên nguồn phụ đề thật nạp muộn!
+      if (gen !== this.generation || (this.session && this.sessionOrigin !== "asr")) return;
       if (running) {
         again = true;
         return;
@@ -530,14 +719,20 @@ export class ContentController {
       running = true;
       try {
         const sources = await adapter.listSources(video);
-        if (gen !== this.generation || this.session) {
-          for (const src of sources) src.dispose(); // không rò listener/timer của source thừa
+        if (gen !== this.generation || (this.session && this.sessionOrigin !== "asr")) {
+          for (const src of sources) src.dispose();
           return;
         }
         if (sources.length === 0) {
-          log("video chưa có nguồn phụ đề phù hợp");
-          this.mountOverlayWithoutSession(video, adapter, scope);
+          if (!this.session) {
+            log("video chưa có nguồn phụ đề phù hợp");
+            this.mountOverlayWithoutSession(video, adapter, scope);
+          }
           return;
+        }
+        // Tìm thấy nguồn phụ đề thật -> dừng ASR (nếu đang nghe) và chuyển sang nguồn thật (L4)
+        if (this.asrHandle || this.sessionOrigin === "asr") {
+          this.stopAsr();
         }
         this.startSession(video, adapter, sources[0], scope, gen, "adapter");
         for (const src of sources.slice(1)) src.dispose();
@@ -553,16 +748,11 @@ export class ContentController {
     };
 
     const { signal } = scope;
-    // Player thêm <track> sau khi tải (đối với HTML5 track thông thường)
     video.textTracks?.addEventListener?.("addtrack", () => void trySetup(), { signal });
-    // Player nạp dữ liệu muộn (YouTube embed là click-to-play: trước khi bấm play, playerResponse chưa có
-    // videoDetails/captionTracks — đã kiểm chứng; player khóa học nạp track sau khi phát) → thử lại khi phát.
     video.addEventListener("loadeddata", () => void trySetup(), { signal });
     video.addEventListener("playing", () => void trySetup(), { signal });
     void trySetup();
 
-    // D0-T1: video của preview Drive nằm trong IFRAME → chỉ frame player mới xin phụ đề.
-    // Không gồm top frame: <video> lạc ở top frame (xem trước khi rê chuột, v.v.) không được gắn phụ đề theo tiêu đề preview.
     if (this.settings.drive?.autoSidecar && isDrivePlayerFrame(window)) {
       void this.trySidecar(video, scope, gen);
     }
@@ -664,7 +854,6 @@ export class ContentController {
         "too_large",
         "bad_format",
         "not_drive",
-        // KHÔNG cache "disabled": SW có thể chưa nạp kịp setting mới bật → lần onVideo sau phải hỏi lại
       ];
       if (key !== null && cacheableReasons.includes(r.reason)) {
         this.sidecarCache.set(key, null);
@@ -717,9 +906,8 @@ export class ContentController {
     source: SubtitleSource,
     scope: Disposer,
     gen: number,
-    origin: "adapter" | "sidecar" | "user"
+    origin: "adapter" | "sidecar" | "user" | "asr"
   ): void {
-    // Thay session cũ (nếu có) — overlay/store/native của video được DÙNG LẠI
     this.sessionScope?.disposeAll();
     this.sessionScope = null;
 
@@ -727,7 +915,13 @@ export class ContentController {
 
     const view = this.ensureView(video, adapter, scope);
     const store = view.store;
-    store.setState({ hasTrack: true, trackTitle: source.track.title, message: null, item: null });
+    store.setState({
+      hasTrack: true,
+      trackTitle: source.track.title,
+      message: null,
+      item: null,
+      asrAvailable: this.computeAsrAvailable(),
+    });
     void this.loadSavedOffset(source.track.trackKey);
 
     const sessionScope = (this.sessionScope = scope.child());
@@ -759,9 +953,9 @@ export class ContentController {
       .then((n) => {
         if (gen !== this.generation) return;
         log(`session ${source.track.trackKey}: ${n} cue`);
-        if (n === 0) {
+        if (n === 0 && origin !== "asr") {
           store.setState({ message: "Không đọc được phụ đề của video này" });
-        } else {
+        } else if (n > 0) {
           this.updateNativeCaptions();
         }
       })
@@ -773,7 +967,6 @@ export class ContentController {
 
 // Chỉ chạy khi có DOM (an toàn với môi trường test)
 if (typeof document !== "undefined" && typeof chrome !== "undefined" && chrome.runtime?.id) {
-  // Content script có thể bị nạp lại trên cùng trang (tiêm lại, extension cập nhật): dọn bản cũ trước
   const g = globalThis as unknown as { __subtransContent?: { dispose(): void } };
   try {
     g.__subtransContent?.dispose();
@@ -786,7 +979,6 @@ if (typeof document !== "undefined" && typeof chrome !== "undefined" && chrome.r
     if (import.meta.env.DEV) console.warn("[SubTrans] content init lỗi:", err);
   });
 
-  // Khởi tạo Drive Top Frame gom index phụ đề (nếu là top frame của Google Drive)
   if (typeof window !== "undefined") {
     initDriveTopFrame(window, document);
   }

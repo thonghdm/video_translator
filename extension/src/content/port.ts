@@ -53,6 +53,7 @@ export class BackgroundPort {
   private port: PortLike | null = null;
   private readonly pending = new Map<string, Pending>();
   private readonly statusListeners = new Set<(s: StatusMsg) => void>();
+  private readonly pushListeners = new Set<(m: B2C) => void>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
   private dead = false;
@@ -109,6 +110,12 @@ export class BackgroundPort {
     return () => this.statusListeners.delete(cb);
   }
 
+  /** Lắng nghe các thông điệp chủ động từ Background (asr.yield, asr.tabCapture.chunk...) */
+  public onPushMessage(cb: (msg: B2C) => void): () => void {
+    this.pushListeners.add(cb);
+    return () => this.pushListeners.delete(cb);
+  }
+
   public get pendingCount(): number {
     return this.pending.size;
   }
@@ -118,6 +125,7 @@ export class BackgroundPort {
     this.reconnectTimer = null;
     this.failAll(new Error("disposed"));
     this.statusListeners.clear();
+    this.pushListeners.clear();
     const p = this.port;
     this.port = null;
     try {
@@ -176,7 +184,16 @@ export class BackgroundPort {
       return;
     }
     const reqId = (msg as { reqId?: string }).reqId;
-    if (!reqId) return;
+    if (!reqId) {
+      for (const cb of this.pushListeners) {
+        try {
+          cb(msg);
+        } catch {
+          /* listener lỗi không làm hỏng port */
+        }
+      }
+      return;
+    }
     const p = this.pending.get(reqId);
     if (!p) return;
     clearTimeout(p.timer);

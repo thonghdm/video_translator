@@ -6,6 +6,7 @@
 import { useEffect, useState, useCallback, useId } from "react";
 import { useSettings } from "../shared/useSettings";
 import { TtsSettingsSection } from "../shared/TtsSettingsSection";
+import { AsrSettingsSection } from "../shared/AsrSettingsSection";
 import { UpdateNotice } from "./UpdateNotice";
 import { version } from "../../package.json";
 import type { SubtitleMode, TranslateMode } from "../shared/types";
@@ -27,6 +28,9 @@ import {
   Subtitles,
   ChevronDown,
   ChevronUp,
+  Square,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 
 const PRESET_COLORS = [
@@ -298,6 +302,64 @@ export function Popup() {
     );
   };
 
+  // Bật/tắt Nghe & Dịch trực tiếp từ Popup (cấp sẵn quyền activeTab/tabCapture cho video CDN khác miền)
+  const handleToggleTabAsr = async (forceTabCapture = false) => {
+    if (!activeTabId) return;
+    const isRunning =
+      tabStatus?.asrState === "listening" ||
+      tabStatus?.asrState === "loading" ||
+      tabStatus?.asrState === "paused_hidden";
+
+    let streamId: string | undefined;
+    if (!isRunning && (forceTabCapture || settings.asr.captureMode === "tab")) {
+      const tc = (
+        chrome as unknown as {
+          tabCapture?: {
+            getMediaStreamId?: (
+              opts: { targetTabId: number },
+              cb: (id: string) => void
+            ) => void;
+          };
+        }
+      ).tabCapture;
+      if (tc?.getMediaStreamId) {
+        streamId = await new Promise<string | undefined>((resolve) => {
+          tc.getMediaStreamId!({ targetTabId: activeTabId }, (id) => {
+            if (chrome.runtime.lastError || !id) resolve(undefined);
+            else resolve(id);
+          });
+        });
+      }
+    }
+
+    chrome.tabs.sendMessage(
+      activeTabId,
+      {
+        type: "tab.asr.toggle",
+        forceTabCapture: !isRunning && (forceTabCapture || settings.asr.captureMode === "tab"),
+        streamId,
+      },
+      () => {
+        void chrome.runtime.lastError;
+        setTimeout(() => void refreshTabStatus(), 250);
+      }
+    );
+  };
+
+  // Tắt/bật tiếng loa riêng biệt (chỉ xem sub im lặng)
+  const handleToggleAsrMuteOutput = () => {
+    if (!activeTabId) return;
+    const nextMuted = !tabStatus?.asrOutputMuted;
+    chrome.tabs.sendMessage(
+      activeTabId,
+      { type: "tab.asr.setMute", muted: nextMuted },
+      () => {
+        void chrome.runtime.lastError;
+        setTimeout(() => void refreshTabStatus(), 150);
+      }
+    );
+  };
+
   if (!loaded) {
     return (
       <div className="w-[360px] p-6 bg-player-bg text-player-text font-sans flex items-center justify-center">
@@ -446,6 +508,73 @@ export function Popup() {
                 Gemini tạm dừng (hết quota / 429)
               </div>
             )}
+
+            {(tabStatus.asrState === "listening" ||
+              tabStatus.asrState === "loading" ||
+              tabStatus.asrState === "paused_hidden") && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleToggleAsrMuteOutput}
+                  className={`flex-1 py-1.5 px-2 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition ${
+                    tabStatus.asrOutputMuted
+                      ? "bg-amber-500/20 border-amber-500/40 text-amber-200 hover:bg-amber-500/30"
+                      : "bg-player-control border-player-border text-neutral-300 hover:text-white"
+                  }`}
+                  title="Tắt tiếng xuất ra loa để chỉ xem phụ đề im lặng (AI vẫn dịch sub bình thường)"
+                >
+                  {tabStatus.asrOutputMuted ? (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Bật lại tiếng loa</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5 text-neutral-400" />
+                      <span>Tắt loa (chỉ xem sub)</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleTabAsr(false)}
+                  className="py-1.5 px-2.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-medium flex items-center justify-center gap-1 transition"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Dừng sub</span>
+                </button>
+              </div>
+            )}
+          </div>
+        ) : tabStatus?.hasVideo ? (
+          <div className="space-y-2 py-1">
+            <div className="text-xs text-neutral-300">
+              Phát hiện video chưa có phụ đề sẵn trên trang này.
+            </div>
+            {tabStatus.message && (
+              <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 px-2 py-1 rounded">
+                {tabStatus.message}
+              </div>
+            )}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="st-popup-asr-start"
+                onClick={() => void handleToggleTabAsr(false)}
+                className="flex-1 py-1.5 px-2.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              >
+                <Subtitles className="w-3.5 h-3.5 text-amber-400" />
+                <span>Dịch sub ngay</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleTabAsr(true)}
+                className="py-1.5 px-2 rounded-md bg-player-control hover:bg-player-control/80 border border-player-border text-cyan-300 text-[11px] font-medium transition"
+                title="Thu trực tiếp âm thanh Tab (dùng khi web phát video từ CDN khác tên miền bị chặn CORS)"
+              >
+                Thu âm Tab
+              </button>
+            </div>
           </div>
         ) : (
           <div className="text-xs text-neutral-400 py-1.5 text-center bg-player-control/50 rounded border border-dashed border-player-border">
@@ -911,6 +1040,14 @@ export function Popup() {
           </div>
         </div>
       </div>
+
+      {/* 5.4 NGHE & DỊCH VIDEO KHÔNG CÓ PHỤ ĐỀ (ASR) */}
+      <AsrSettingsSection
+        asr={settings.asr}
+        hasGeminiKey={Boolean(settings.gemini.apiKey)}
+        onChange={(asr) => updateSettings({ asr })}
+        compact
+      />
 
       {/* 5.5 THUYẾT MINH TIẾNG VIỆT (EDGE TTS) */}
       <TtsSettingsSection

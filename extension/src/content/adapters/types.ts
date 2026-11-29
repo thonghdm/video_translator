@@ -1,16 +1,20 @@
 /**
- * SubTrans Extension — Giao diện adapter theo trang (PLAN 4.3)
+ * SubTrans Extension — Giao diện adapter theo trang (PLAN 4.3 & Phase 10 ASR)
  */
 import type { Cue, SubtitleItem, TrackRef } from "../../shared/types";
 
 export interface SubtitleSource {
   readonly track: TrackRef;
+  /** Độ trễ cho phép khi hiển thị phụ đề trực tiếp (ASR): nếu không có cue khớp `t` thì tra `t - liveLagSec` */
+  readonly liveLagSec?: number;
   /** Toàn bộ cue lấy được (rỗng nếu không lấy được) */
   load(): Promise<Cue[]>;
   /** Dành cho nguồn đã có sẵn bản dịch (ví dụ: file song ngữ nhập vào) */
   getInitialItems?(): SubtitleItem[];
-  /** Track tải thêm cue (player HLS/DASH nạp dần). Trả về hàm hủy đăng ký. */
+  /** Track tải thêm cue (player HLS/DASH nạp dần hoặc ASR trực tiếp). Trả về hàm hủy đăng ký. */
   onCuesChanged?(cb: (cues: Cue[]) => void): () => void;
+  /** Thông báo khi ASR tự động phát hiện ngôn ngữ nói thật của video */
+  onLangDetected?(cb: (lang: string) => void): () => void;
   dispose(): void;
 }
 

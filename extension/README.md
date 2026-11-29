@@ -8,7 +8,12 @@ Tiện ích cho các trình duyệt nhân Chromium (Chrome, Edge, Brave, Cốc C
 
 ## Tính năng
 
-**Nguồn phụ đề gốc (tiếng Anh)**
+**Nguồn phụ đề gốc (đa ngôn ngữ → Tiếng Việt)**
+- **🎧 Nghe & dịch trực tiếp video KHÔNG có phụ đề (ASR Đa ngôn ngữ — Mới):** Hoạt động trên mọi trang web thường, khóa học, tin tức, blog, Drive và YouTube không có CC. Rê chuột lên góc trên phải video → bấm **Nghe & dịch** (hoặc mở biểu tượng SubTrans trên thanh trình duyệt → bấm **Nghe & dịch ngay** / **Thu âm Tab**).
+  - **2 cơ chế nhận diện giọng nói:**
+    1. **Cloud siêu tốc (Groq Whisper `whisper-large-v3-turbo` / Gemini Audio):** Nhẹ máy 100%, tốc độ ~0.2–0.5s, tự nhận diện đa ngôn ngữ (Anh, Trung, Nhật, Hàn, Pháp, Đức, Tây Ban Nha, Nga…). Có thể dùng sẵn Gemini API key hoặc dán Groq API key miễn phí (`console.groq.com/keys`).
+    2. **Whisper chạy trực tiếp trên trình duyệt (WebGPU / WASM):** Miễn phí 100%, không cần API key, âm thanh xử lý hoàn toàn trên máy không gửi đi đâu. Lần đầu dùng có hộp xác nhận tải model từ `huggingface.co` (~75–145 MB, lưu cache dùng lại các lần sau; có nút **Xóa model đã tải** trong trang Cài đặt).
+  - **Thu âm Hybrid vượt rào cản CORS CDN trên web thường:** Tự động bắt trực tiếp thẻ `<video>` khi cùng tên miền/`blob:`, và tự động chuyển sang **Thu âm Tab (`chrome.tabCapture`)** khi trang web tải video từ CDN khác tên miền không bật CORS.
 - **YouTube** (`/watch`): phụ đề thủ công hoặc tự động (auto-CC). Tiện ích tự lấy phụ đề kể cả khi bạn đang tắt CC, và ẩn phụ đề gốc của YouTube để không bị hiện 2 lớp.
 - **Video HTML5 có `<track>`** trên mọi trang web.
 - **Google Drive preview:** tự nhận file phụ đề nằm cùng thư mục (xem chi tiết ở mục riêng bên dưới).
