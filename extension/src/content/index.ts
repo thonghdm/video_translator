@@ -14,7 +14,14 @@ import type { SubtitleMode } from "../shared/types";
 import { Disposer } from "../shared/disposer";
 import { VideoDetector } from "./videoDetector";
 import { createHtml5Adapter } from "./adapters/html5";
-import { createCourseAdapter } from "./adapters/course";
+import {
+  createCourseAdapter,
+  getSharedUdemyHookClient,
+  isCourseHost,
+  isUdemyHost,
+  setUdemyNativeCaptionsHidden,
+  watchCourseNavigation,
+} from "./adapters/course";
 import {
   createYouTubeAdapter,
   getSharedHookClient,
@@ -228,6 +235,17 @@ export class ContentController {
         this.onVideo(v);
       }, getSharedHookClient());
       d.add(offNav);
+    } else if (isCourseHost(location.hostname)) {
+      if (isUdemyHost(location.hostname)) {
+        getSharedUdemyHookClient().start();
+      }
+      const offCourseNav = watchCourseNavigation((href) => {
+        log("Trang khóa học đổi bài →", href);
+        detector.rescan();
+        const v = detector.getCurrent() || this.currentVideo;
+        if (v) this.onVideo(v);
+      });
+      d.add(offCourseNav);
     }
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -597,13 +615,17 @@ export class ContentController {
   }
 
   private updateNativeCaptions(): void {
-    if (!isYouTubeHost(location.hostname)) return;
-    const hide =
-      (this.settings.youtube?.hideNativeCaptions ?? true) &&
+    const activeSub =
       this.settings.subtitleMode !== "off" &&
       this.session !== null &&
       this.session.getItems().length > 0;
-    setYouTubeNativeCaptionsHidden(hide, document);
+
+    if (isYouTubeHost(location.hostname)) {
+      const hide = (this.settings.youtube?.hideNativeCaptions ?? true) && activeSub;
+      setYouTubeNativeCaptionsHidden(hide, document);
+    } else if (isUdemyHost(location.hostname)) {
+      setUdemyNativeCaptionsHidden(activeSub, document);
+    }
   }
 
   private teardownVideo(): void {
@@ -612,6 +634,7 @@ export class ContentController {
     this.currentVideo = null;
     this.offset = 0;
     if (isYouTubeHost(location.hostname)) setYouTubeNativeCaptionsHidden(false, document);
+    if (isUdemyHost(location.hostname)) setUdemyNativeCaptionsHidden(false, document);
     this.session?.dispose();
     this.session = null;
     this.sessionOrigin = null;
@@ -751,6 +774,10 @@ export class ContentController {
     video.textTracks?.addEventListener?.("addtrack", () => void trySetup(), { signal });
     video.addEventListener("loadeddata", () => void trySetup(), { signal });
     video.addEventListener("playing", () => void trySetup(), { signal });
+    if (isUdemyHost(location.hostname)) {
+      const offUdemy = getSharedUdemyHookClient().onUpdate(() => void trySetup());
+      scope.add(offUdemy);
+    }
     void trySetup();
 
     if (this.settings.drive?.autoSidecar && isDrivePlayerFrame(window)) {
@@ -953,7 +980,21 @@ export class ContentController {
       .then((n) => {
         if (gen !== this.generation) return;
         log(`session ${source.track.trackKey}: ${n} cue`);
-        if (n === 0 && origin !== "asr") {
+        if (n === 0 && origin === "adapter") {
+          // Giải phóng session rỗng (0/0 câu) để nếu nguồn phụ đề thật nạp muộn vẫn có thể thử lại
+          if (this.session === session) {
+            this.sessionScope?.disposeAll();
+            this.sessionScope = null;
+            this.session = null;
+            this.sessionOrigin = null;
+          }
+          store.setState({
+            hasTrack: false,
+            item: null,
+            message: "Không đọc được phụ đề của video này",
+            asrAvailable: this.computeAsrAvailable(),
+          });
+        } else if (n === 0 && origin !== "asr") {
           store.setState({ message: "Không đọc được phụ đề của video này" });
         } else if (n > 0) {
           this.updateNativeCaptions();

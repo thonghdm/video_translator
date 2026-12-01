@@ -15,6 +15,7 @@ export interface VideoLike {
   readyState: number;
   currentSrc?: string;
   src?: string;
+  srcObject?: unknown;
   querySelector?(sel: string): unknown;
   isConnected?: boolean;
 }
@@ -26,8 +27,43 @@ export function isCandidateVideo(v: VideoLike): boolean {
     v.readyState >= 1 ||
     Boolean(v.currentSrc) ||
     Boolean(v.src) ||
+    Boolean(v.srcObject) ||
     Boolean(v.querySelector?.("source"))
   );
+}
+
+/**
+ * Thu thập mọi thẻ <video> trong document; chỉ duyệt vào Shadow DOM mở khi document chính
+ * chưa có video hợp lệ (tránh tốn chi phí duyệt cây DOM trên các trang thông thường).
+ */
+export function queryAllVideos(doc: Document): HTMLVideoElement[] {
+  const direct = Array.from(doc.querySelectorAll("video"));
+  if (direct.some((v) => isCandidateVideo(v))) {
+    return direct;
+  }
+
+  const found: HTMLVideoElement[] = [...direct];
+  const root = doc.body ?? doc.documentElement;
+  if (!root || typeof root.querySelectorAll !== "function") return found;
+
+  const stack: ParentNode[] = [root];
+  let visited = 0;
+  const MAX_SHADOW_ROOTS = 200;
+
+  while (stack.length > 0 && visited < MAX_SHADOW_ROOTS) {
+    const node = stack.pop()!;
+    const els = node.querySelectorAll("*");
+    for (let i = 0; i < els.length; i++) {
+      const sr = (els[i] as HTMLElement).shadowRoot;
+      if (!sr) continue;
+      visited++;
+      if (visited > MAX_SHADOW_ROOTS) break;
+      const vids = sr.querySelectorAll("video");
+      for (let j = 0; j < vids.length; j++) found.push(vids[j]);
+      stack.push(sr);
+    }
+  }
+  return found;
 }
 
 export function pickLargestVideo<T extends VideoLike>(videos: ArrayLike<T>): T | null {
@@ -77,7 +113,7 @@ export class VideoDetector {
 
   private scan(): void {
     if (this.disposer.isDisposed) return;
-    const best = pickLargestVideo(this.doc.querySelectorAll("video"));
+    const best = pickLargestVideo(queryAllVideos(this.doc));
     if (best === this.current) return;
     this.current = best;
     this.onChange(best);
@@ -109,15 +145,22 @@ export class VideoDetector {
     d.interval(() => this.scan(), 3000);
   }
 
-  /** Đã có video: ngắt observer, chỉ kiểm tra video còn trong DOM */
+  /** Đã có video: ngắt observer, kiểm tra định kỳ video còn hợp lệ hoặc có video lớn hơn mới xuất hiện */
   private watchCurrent(): void {
     this.phase?.disposeAll();
     const d = (this.phase = this.disposer.child());
     d.interval(() => {
-      if (this.current && !this.current.isConnected) {
+      if (!this.current || !this.current.isConnected || !isCandidateVideo(this.current)) {
         this.current = null;
         this.onChange(null);
         this.scan();
+        return;
+      }
+      // Nếu SPA/modal gắn thêm video mới lớn hơn (vd. Udemy mở preview / đổi bài giảng)
+      const best = pickLargestVideo(this.doc.querySelectorAll("video"));
+      if (best && best !== this.current) {
+        this.current = best;
+        this.onChange(best);
       }
     }, 2000);
   }

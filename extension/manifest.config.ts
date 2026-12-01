@@ -50,6 +50,13 @@ export default defineManifest({
       all_frames: true
     },
     {
+      matches: ["https://*.udemy.com/*"],
+      js: ["src/content/udemy-hook.ts"],
+      run_at: "document_start",
+      world: "MAIN",
+      all_frames: true
+    },
+    {
       matches: ["<all_urls>"],
       js: ["src/content/index.ts"],
       run_at: "document_idle",

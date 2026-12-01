@@ -2,15 +2,26 @@
  * Unit tests cho Phase 9: Google Drive Embed và Course Platforms (Udemy, Coursera, edX)
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { isYouTubeHost, isYouTubeWatch } from "../src/content/adapters/youtube";
 import { extractVideoId } from "../src/content/adapters/ytParser";
 import {
   isCourseHost,
+  isUdemyHost,
+  isThumbnailSpriteVtt,
   findCoursePlayerContainer,
   containerFitsVideo,
   createCourseAdapter,
+  pickUdemyCaptionTrack,
+  UdemyHookClient,
+  UdemyVttSource,
+  setUdemyNativeCaptionsHidden,
 } from "../src/content/adapters/course";
+import {
+  isCandidateVideo,
+  queryAllVideos,
+  VideoDetector,
+} from "../src/content/videoDetector";
 
 describe("Phase 9: Google Drive & YouTube Embed Detection", () => {
   it("isYouTubeHost: nhận diện cả youtube.googleapis.com và youtube-nocookie", () => {
@@ -130,5 +141,220 @@ describe("Phase 9: Course Platforms Adapter (Udemy, Coursera, edX)", () => {
     // Không được làm văng lỗi (crash) ra ngoài
     const sources = await adapter.listSources(faultyVideo);
     expect(sources).toEqual([]);
+  });
+
+  it("Udemy React player mới: nhận [data-purpose='media-player-container'] và isUdemyHost", () => {
+    expect(isUdemyHost("www.udemy.com")).toBe(true);
+    expect(isUdemyHost("udemy.com")).toBe(true);
+    expect(isUdemyHost("coursera.org")).toBe(false);
+
+    const rect = (w: number, h: number) => () =>
+      ({ width: w, height: h, left: 0, top: 0, right: w, bottom: h, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    const container = document.createElement("div");
+    container.setAttribute("data-purpose", "media-player-container");
+    container.className = "_media-player_1kbii_22";
+    container.style.position = "relative";
+    container.getBoundingClientRect = rect(800, 450);
+
+    const video = document.createElement("video");
+    video.className = "_video_1kbii_50";
+    video.getBoundingClientRect = rect(800, 450);
+    container.appendChild(video);
+    document.body.appendChild(container);
+
+    expect(findCoursePlayerContainer(video)).toBe(container);
+    document.body.innerHTML = "";
+  });
+
+  it("pickUdemyCaptionTrack: ưu tiên tiếng Anh thủ công → tiếng Anh tự động → track đầu tiên", () => {
+    const pickedManual = pickUdemyCaptionTrack([
+      { url: "https://vtt-c.udemycdn.com/vi.vtt", locale: "vi_VN", label: "Vietnamese" },
+      { url: "https://vtt-c.udemycdn.com/en-auto.vtt", locale: "en_US", label: "English [Auto]", source: "auto" },
+      { url: "https://vtt-c.udemycdn.com/en.vtt", locale: "en_US", label: "English" },
+    ]);
+    expect(pickedManual?.url).toBe("https://vtt-c.udemycdn.com/en.vtt");
+
+    const pickedAuto = pickUdemyCaptionTrack([
+      { url: "https://vtt-c.udemycdn.com/es.vtt", locale: "es_ES", label: "Spanish" },
+      { url: "https://vtt-c.udemycdn.com/en-auto.vtt", locale: "en_US", label: "English [Auto]" },
+    ]);
+    expect(pickedAuto?.url).toBe("https://vtt-c.udemycdn.com/en-auto.vtt");
+
+    const pickedFallback = pickUdemyCaptionTrack([
+      { url: "https://vtt-c.udemycdn.com/ja.vtt", locale: "ja_JP", label: "Japanese" },
+    ]);
+    expect(pickedFallback?.url).toBe("https://vtt-c.udemycdn.com/ja.vtt");
+  });
+
+  it("UdemyHookClient & CourseAdapter: bắt trực tiếp VTT và API tracks không cần <track> trên <video>", async () => {
+    const client = new UdemyHookClient();
+    const onUpdate = vi.fn();
+    const off = client.onUpdate(onUpdate);
+
+    const sampleVtt = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello Udemy\n";
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        data: {
+          source: "subtrans-udemy",
+          kind: "vtt",
+          url: "https://vtt-cf.udemycdn.com/en.vtt",
+          body: sampleVtt,
+          pageUrl: "https://www.udemy.com/course/python/learn/lecture/100",
+          ts: Date.now(),
+        },
+      })
+    );
+
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    expect(client.getVttForPage("https://www.udemy.com/course/python/learn/lecture/100?start=10")?.body).toBe(
+      sampleVtt
+    );
+    // Không rò phụ đề sang bài giảng khác
+    expect(client.getVttForPage("https://www.udemy.com/course/python/learn/lecture/200")).toBeNull();
+
+    // Test API tracks fallback
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        data: {
+          source: "subtrans-udemy",
+          kind: "tracks",
+          tracks: [
+            { url: "https://vtt-cf.udemycdn.com/lecture200-en.vtt", locale: "en_US", label: "English" },
+          ],
+          pageUrl: "https://www.udemy.com/course/python/learn/lecture/200",
+          ts: Date.now(),
+        },
+      })
+    );
+    expect(client.getTracksForPage("https://www.udemy.com/course/python/learn/lecture/200")).toHaveLength(1);
+
+    // Loại bỏ WebVTT thumbnail sprite (thumb-sprites.jpg#xywh=...)
+    const spriteVtt =
+      "WEBVTT\n\n00:02:25.000 --> 00:02:30.000\nthumb-sprites.jpg#xywh=160,630,160,90\n";
+    expect(isThumbnailSpriteVtt(spriteVtt)).toBe(true);
+    expect(isThumbnailSpriteVtt(sampleVtt)).toBe(false);
+
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        data: {
+          source: "subtrans-udemy",
+          kind: "vtt",
+          url: "https://cdn.udemycdn.com/thumbnails.vtt",
+          body: spriteVtt,
+          pageUrl: "https://www.udemy.com/course/python/learn/lecture/300",
+          ts: Date.now(),
+        },
+      })
+    );
+    expect(client.getVttForPage("https://www.udemy.com/course/python/learn/lecture/300")).toBeNull();
+
+    // Không lọc nhầm phụ đề nói về file ảnh .png/.jpg
+    const normalImgTalk = "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nSave the icon as logo.png and upload it.\n";
+    expect(isThumbnailSpriteVtt(normalImgTalk)).toBe(false);
+
+    // Prefetch bài giảng 500 trước khi pushState đổi URL (pageUrl vẫn là 200) → vẫn tra đúng theo lectureId 500
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        data: {
+          source: "subtrans-udemy",
+          kind: "tracks",
+          lectureId: "500",
+          tracks: [{ url: "https://vtt-cf.udemycdn.com/lecture500-en.vtt", locale: "en_US", label: "English" }],
+          pageUrl: "https://www.udemy.com/course/python/learn/lecture/200",
+          ts: Date.now(),
+        },
+      })
+    );
+    expect(client.getTracksForPage("https://www.udemy.com/course/python/learn/lecture/500")[0]?.url).toBe(
+      "https://vtt-cf.udemycdn.com/lecture500-en.vtt"
+    );
+    // Không đè nhầm bài 200
+    expect(client.getTracksForPage("https://www.udemy.com/course/python/learn/lecture/200")[0]?.url).toBe(
+      "https://vtt-cf.udemycdn.com/lecture200-en.vtt"
+    );
+
+    // Giải mã HTML entities trong UdemyVttSource
+    const video = document.createElement("video");
+    const vttSrc = new UdemyVttSource(video, {
+      url: "https://vtt-cf.udemycdn.com/en.vtt",
+      body: "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nIt&#39;s&nbsp;Node &amp; Express!\n",
+    });
+    const cues = await vttSrc.load();
+    expect(cues).toHaveLength(1);
+    expect(cues[0].text).toBe("It's Node & Express!");
+
+    off();
+    client.dispose();
+  });
+
+  it("setUdemyNativeCaptionsHidden: chèn và gỡ thẻ style ẩn caption gốc", () => {
+    setUdemyNativeCaptionsHidden(true, document);
+    expect(document.getElementById("subtrans-hide-udemy-cc")).not.toBeNull();
+    setUdemyNativeCaptionsHidden(false, document);
+    expect(document.getElementById("subtrans-hide-udemy-cc")).toBeNull();
+  });
+});
+
+describe("VideoDetector: srcObject, Shadow DOM, và chuyển video SPA", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+
+  it("isCandidateVideo: chấp nhận video có srcObject (MSE/Shaka)", () => {
+    expect(
+      isCandidateVideo({
+        getBoundingClientRect: () => ({ width: 640, height: 360 }),
+        readyState: 0,
+        srcObject: {},
+      })
+    ).toBe(true);
+  });
+
+  it("queryAllVideos: tìm được <video> nằm trong Shadow DOM mở", () => {
+    const host = document.createElement("div");
+    const shadow = host.attachShadow({ mode: "open" });
+    const v = document.createElement("video");
+    v.src = "https://cdn.example.com/lecture.mp4";
+    v.getBoundingClientRect = () =>
+      ({ width: 800, height: 450, left: 0, top: 0, right: 800, bottom: 450, x: 0, y: 0, toJSON() {} }) as DOMRect;
+    shadow.appendChild(v);
+    document.body.appendChild(host);
+
+    const found = queryAllVideos(document);
+    expect(found).toContain(v);
+  });
+
+  it("VideoDetector: chuyển sang video mới khi video cũ bị ẩn (0×0) dù vẫn connected", () => {
+    vi.useFakeTimers();
+    const rect = (w: number, h: number) => () =>
+      ({ width: w, height: h, left: 0, top: 0, right: w, bottom: h, x: 0, y: 0, toJSON() {} }) as DOMRect;
+
+    const v1 = document.createElement("video");
+    v1.src = "https://cdn.example.com/preview.mp4";
+    v1.getBoundingClientRect = rect(400, 225);
+    document.body.appendChild(v1);
+
+    const changes: Array<HTMLVideoElement | null> = [];
+    const detector = new VideoDetector(document, (v) => changes.push(v));
+    detector.start();
+    expect(changes).toEqual([v1]);
+
+    // Video 1 bị ẩn (0x0) nhưng vẫn ở trong DOM; video 2 xuất hiện
+    v1.getBoundingClientRect = rect(0, 0);
+    const v2 = document.createElement("video");
+    v2.src = "https://cdn.example.com/lecture.mp4";
+    v2.getBoundingClientRect = rect(800, 450);
+    document.body.appendChild(v2);
+
+    vi.advanceTimersByTime(2100);
+    expect(detector.getCurrent()).toBe(v2);
+    expect(changes[changes.length - 1]).toBe(v2);
+
+    detector.dispose();
   });
 });
